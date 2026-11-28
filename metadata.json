@@ -1,0 +1,6 @@
+{
+  "name": "斗魂突击 · Soul Brawl 2.5D",
+  "description": "致敬经典小斗士的现代街机风 2.5D 零服务器 P2P 格斗游戏，融合硬核打击反馈、道具混战、倒地追击与生存车轮战。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
