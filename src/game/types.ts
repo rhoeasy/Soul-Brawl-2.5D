@@ -28,6 +28,7 @@ export type FighterActionState =
   | 'IDLE'
   | 'WALK'
   | 'RUN'
+  | 'DASH'
   | 'JUMP'
   | 'DEFEND'
   | 'ATTACK_1'
@@ -130,16 +131,58 @@ export type UpgradeId =
   | 'life_steal'
   | 'sky_mastery'
   | 'spell_haste'
-  | 'golden_bell';
+  | 'golden_bell'
+  | 'orbit_swords'
+  | 'black_hole'
+  | 'celestial_beam'
+  | 'astral_clone'
+  | 'meteor_rain';
 
 export interface UpgradeSpec {
   id: UpgradeId;
   name: string;
-  category: '剑意' | '轻功' | '仙术' | '体魄';
+  category: '剑意' | '轻功' | '仙术' | '体魄' | '神通';
   maxLevel: number;
   color: string;
   shortEffect: string;
   description: string;
+}
+
+export type WaveEventType =
+  | 'spirit_surge'
+  | 'tribulation_storm'
+  | 'sky_treasure'
+  | 'danmaku_raid';
+
+export interface WaveEventInfo {
+  type: WaveEventType;
+  name: string;
+  description: string;
+  color: string;
+}
+
+export interface SkyVortex {
+  id: string;
+  ownerUid: string;
+  ownerTeam: 0 | 1;
+  x: number;
+  z: number;
+  y: number;
+  radius: number;
+  damage: number;
+  life: number;
+  maxLife: number;
+  color: string;
+}
+
+export interface SkyHazard {
+  id: string;
+  x: number;
+  z: number;
+  y: number;
+  radius: number;
+  timer: number;
+  maxTimer: number;
 }
 
 export interface StageStructure {
@@ -185,6 +228,15 @@ export interface StageSpec {
   structures: StageStructure[];
 }
 
+export interface StructureRuntimeState {
+  id: string;
+  hp: number;
+  maxHp: number;
+  destroyed: boolean;
+  hitFlash: number;
+  shakeTimer: number;
+}
+
 export interface WeaponSpec {
   type: WeaponType;
   name: string;
@@ -198,6 +250,9 @@ export interface WeaponSpec {
   color: string;
   accent: string;
   description: string;
+  jSkillName?: string;
+  uSkillName?: string;
+  oSkillName?: string;
 }
 
 export interface HeldWeapon {
@@ -214,6 +269,7 @@ export interface InputState {
   attack: boolean;
   jump: boolean;
   defend: boolean;
+  dash: boolean;
   skillFwd: boolean;
   skillUp: boolean;
   skillDown: boolean;
@@ -221,6 +277,7 @@ export interface InputState {
   attackPressed: boolean;
   jumpPressed: boolean;
   defendPressed: boolean;
+  dashPressed: boolean;
   skillFwdPressed: boolean;
   skillUpPressed: boolean;
   skillDownPressed: boolean;
@@ -285,10 +342,17 @@ export interface FighterEntity {
   maxAbsorbEnergy: number;
   guardHoldTimer: number;
   lockedTargetUid: string | null;
+  awakenGauge: number;
+  awakenTimer: number;
+  maxAwakenDuration: number;
+  orbitAngle: number;
+  spellCastCounter: number;
+  dashCooldown: number;
+  primaryShotCooldown: number;
   animTime: number;
   afterimages: Array<{ x: number; z: number; y: number; facing: -1 | 1; state: FighterActionState; alpha: number; color: string }>;
   // Buffered inputs (ms remaining)
-  bufferedAction: 'ATTACK' | 'JUMP' | 'SKILL_FWD' | 'SKILL_UP' | 'SKILL_DOWN' | 'UKEMI' | null;
+  bufferedAction: 'ATTACK' | 'JUMP' | 'DASH' | 'SKILL_FWD' | 'SKILL_UP' | 'SKILL_DOWN' | 'UKEMI' | null;
   bufferTimer: number;
   lastHitBy: string | null;
 }
@@ -316,7 +380,18 @@ export interface ArenaItem {
 
 export interface Projectile {
   id: string;
-  kind: 'fireball' | 'ice_shard' | 'wind_slash' | 'shockwave' | 'ice_pillar' | 'thunder_bolt';
+  kind:
+    | 'fireball'
+    | 'ice_shard'
+    | 'wind_slash'
+    | 'shockwave'
+    | 'ice_pillar'
+    | 'thunder_bolt'
+    | 'celestial_beam'
+    | 'meteor'
+    | 'chakram'
+    | 'thunder_orb'
+    | 'cauldron_bomb';
   ownerUid: string;
   ownerTeam: 0 | 1;
   x: number;
@@ -337,6 +412,9 @@ export interface Projectile {
   pierce: boolean;
   homing?: boolean;
   reflected?: boolean;
+  returning?: boolean;
+  returnTimer?: number;
+  structureDmgMult?: number;
   hitUids: string[];
 }
 
@@ -363,7 +441,8 @@ export interface Particle {
     | 'petal'
     | 'rune'
     | 'sword_mote'
-    | 'bolt_arc';
+    | 'bolt_arc'
+    | 'debris';
   rot?: number;
   vrot?: number;
 }
@@ -453,6 +532,12 @@ export interface HudFighterSnapshot {
   absorbEnergy: number;
   maxAbsorbEnergy: number;
   lockedTargetName: string | null;
+  awakenGauge: number;
+  awakenActive: boolean;
+  awakenRatio: number;
+  orbitSwordCount: number;
+  dashReady: boolean;
+  dashCooldownRatio: number;
   altitude: number;
   statusTag: string | null;
 }
@@ -500,6 +585,9 @@ export interface HudSnapshot {
   upgradePoints: number;
   upgradeLevels: Partial<Record<UpgradeId, number>>;
   upgradeChoices: UpgradeSpec[] | null;
+  waveEvent: WaveEventInfo | null;
+  clashCount: number;
+  structuresBroken: number;
 }
 
 // Compact P2P Network Payloads
@@ -530,7 +618,11 @@ export interface P2PEventFx {
     | 'qinggong'
     | 'thunder'
     | 'teleport'
-    | 'reflect';
+    | 'reflect'
+    | 'clash'
+    | 'awaken'
+    | 'dash'
+    | 'shatter';
   x: number;
   z: number;
   y: number;
@@ -549,6 +641,7 @@ export interface P2PStatePacket {
   wt: 0 | 1 | null;
   wtx: string;
   sbr?: boolean;
+  ds?: string[];
   ft: Array<{
     u: string;
     s: number;

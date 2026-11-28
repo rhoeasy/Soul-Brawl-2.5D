@@ -275,24 +275,32 @@ export default function App() {
 
     rafId = requestAnimationFrame(loop);
 
-    const onUpgradeHotkey = (e: KeyboardEvent) => {
-      if (e.code !== 'KeyE') return;
+    const onCombatHotkeys = (e: KeyboardEvent) => {
       if (screenRef.current !== 'PLAYING') return;
       const eng = engineRef.current;
-      if (!eng || eng.mode !== 'SURVIVAL' || eng.phase !== 'FIGHT' || eng.upgradePoints <= 0) {
-        return;
-      }
-      e.preventDefault();
-      if (eng.openUpgradePicker(false)) {
-        soundEngine.playUiClick();
+      if (!eng) return;
+
+      if (e.code === 'KeyE') {
+        if (eng.mode !== 'SURVIVAL' || eng.phase !== 'FIGHT' || eng.upgradePoints <= 0) {
+          return;
+        }
+        e.preventDefault();
+        if (eng.openUpgradePicker(false)) {
+          soundEngine.playUiClick();
+          setHud(eng.getHudSnapshot());
+        }
+      } else if (e.code === 'KeyR') {
+        if (eng.phase !== 'FIGHT') return;
+        e.preventDefault();
+        eng.triggerPlayerSkill('AWAKEN');
         setHud(eng.getHudSnapshot());
       }
     };
-    window.addEventListener('keydown', onUpgradeHotkey);
+    window.addEventListener('keydown', onCombatHotkeys);
 
     return () => {
       cancelAnimationFrame(rafId);
-      window.removeEventListener('keydown', onUpgradeHotkey);
+      window.removeEventListener('keydown', onCombatHotkeys);
       input.detach();
       p2p.close(false);
     };

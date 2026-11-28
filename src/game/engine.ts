@@ -41,15 +41,22 @@ import {
   P2PStatePacket,
   Particle,
   Projectile,
+  SkyHazard,
+  SkyVortex,
   SlashArc,
   SpellScreenEffect,
   StageId,
+  StageStructure,
+  StructureRuntimeState,
   UpgradeId,
   UpgradeSpec,
+  WaveEventInfo,
+  WaveEventType,
   WeaponType,
 } from './types';
 
 const BEST_WAVE_STORAGE_KEY = 'soul_brawl_best_wave';
+const MAX_PROJECTILES = 40;
 
 let entitySeq = 1;
 function nextId(prefix: string): string {
@@ -70,10 +77,16 @@ export class CombatEngine {
   public items: ArenaItem[] = [];
   public buffDrops: BuffDrop[] = [];
   public projectiles: Projectile[] = [];
+  public vortexes: SkyVortex[] = [];
+  public skyHazards: SkyHazard[] = [];
   public particles: Particle[] = [];
   public slashArcs: SlashArc[] = [];
   public callouts: FloatingCallout[] = [];
   public stageBuffCooldown = 0;
+  public waveEvent: WaveEventInfo | null = null;
+  public clashCount = 0;
+  public structureStates = new Map<string, StructureRuntimeState>();
+  public structuresBroken = 0;
 
   // Survival Cultivation Upgrade System (kill an enemy OR clear a wave to break through!)
   public upgradePoints = 0;
@@ -116,6 +129,10 @@ export class CombatEngine {
   private p2FighterId: FighterId = 'frost';
   private itemSpawnTimer = 3.5;
   private buffSpawnTimer = 2.8;
+  private meteorTimer = 3.8;
+  private hazardTimer = 2.6;
+  private eventRainTimer = 3.4;
+  private orbitHitCooldowns = new Map<string, number>();
   private transitionTimer = 0;
   private aiBrain = new CombatAiBrain();
   private pendingFx: P2PEventFx[] = [];
@@ -157,13 +174,16 @@ export class CombatEngine {
     this.cameraY = 0;
     this.resetUpgrades();
     this.resetWorldArrays();
+    this.waveEvent = null;
+    this.clashCount = 0;
+    const cx = WORLD_WIDTH * 0.5;
     this.fighters = [
-      this.createFighter('blaze', 0, 0, 1210, 612, 1, false, false),
-      this.createFighter('zephyr', 1, 1, 1670, 612, -1, false, false),
+      this.createFighter('blaze', 0, 0, cx - 240, 612, 1, false, false),
+      this.createFighter('zephyr', 1, 1, cx + 240, 612, -1, false, false),
     ];
-    this.spawnItem('broadsword', 1440, 535);
-    this.spawnItem('bat', 1360, 632);
-    this.spawnItem('crate', 1560, 540);
+    this.spawnItem('broadsword', cx, 535);
+    this.spawnItem('bat', cx - 85, 632);
+    this.spawnItem('crate', cx + 120, 540);
     this.itemSpawnTimer = 4;
     this.phaseBanner = null;
   }
@@ -209,12 +229,22 @@ export class CombatEngine {
       return false;
     }
 
-    // Shuffle and pick up to 3 distinct Xianxia cultivation upgrades
-    const pool = [...available];
+    // Shuffle and pick up to 3 distinct Xianxia cultivation upgrades, guaranteeing transformative 神通 evolutions!
+    const shenTongPool = available.filter((u) => u.category === '神通');
+    const regularPool = available.filter((u) => u.category !== '神通');
     const picked: UpgradeSpec[] = [];
-    while (picked.length < 3 && pool.length > 0) {
-      const idx = Math.floor(Math.random() * pool.length);
-      picked.push(pool.splice(idx, 1)[0]);
+
+    const wantShenTong =
+      this.cultivationLevel >= 2 ? 2 : this.cultivationLevel >= 1 ? 1 : Math.random() < 0.65 ? 1 : 0;
+    for (let i = 0; i < wantShenTong && shenTongPool.length > 0 && picked.length < 3; i++) {
+      const idx = Math.floor(Math.random() * shenTongPool.length);
+      picked.push(shenTongPool.splice(idx, 1)[0]);
+    }
+
+    const remainingPool = [...regularPool, ...shenTongPool];
+    while (picked.length < 3 && remainingPool.length > 0) {
+      const idx = Math.floor(Math.random() * remainingPool.length);
+      picked.push(remainingPool.splice(idx, 1)[0]);
     }
 
     this.upgradeChoices = picked;
@@ -316,6 +346,8 @@ export class CombatEngine {
     this.hitstopTimer = 0;
     this.slowMoTimer = 0;
     this.shakeIntensity = 0;
+    this.waveEvent = null;
+    this.clashCount = 0;
     this.aiBrain.reset();
     this.resetUpgrades();
 
@@ -353,7 +385,8 @@ export class CombatEngine {
     this.aiBrain.reset();
     this.resetWorldArrays();
 
-    const p1 = this.createFighter(this.p1FighterId, 0, 0, 1180, 616, 1, true, false, 1.15);
+    const cx = WORLD_WIDTH * 0.5;
+    const p1 = this.createFighter(this.p1FighterId, 0, 0, cx - 260, 616, 1, true, false, 1.15);
     const bodyLv = this.upgradeLevels['immortal_body'] ?? 0;
     const spiritLv = this.upgradeLevels['spirit_sea'] ?? 0;
     const bellLv = this.upgradeLevels['golden_bell'] ?? 0;
@@ -387,13 +420,173 @@ export class CombatEngine {
     this.items = [];
     this.buffDrops = [];
     this.projectiles = [];
+    this.vortexes = [];
+    this.skyHazards = [];
     this.particles = [];
     this.slashArcs = [];
     this.callouts = [];
     this.pendingFx = [];
+    this.orbitHitCooldowns.clear();
     this.spellScreenFx = null;
     this.stageBuffCooldown = 0;
     this.buffSpawnTimer = 2.8;
+    this.meteorTimer = 3.8;
+    this.hazardTimer = 2.6;
+    this.eventRainTimer = 3.4;
+    this.initStructureStates();
+  }
+
+  private initStructureStates(): void {
+    this.structureStates.clear();
+    this.structuresBroken = 0;
+    for (const s of STAGE_MAP[this.stageId].structures) {
+      const maxHp =
+        s.kind === 'grand_stage'
+          ? 380
+          : s.kind === 'upper_deck'
+            ? 240
+            : s.kind === 'cloud_platform'
+              ? s.grantsBuffPad
+                ? 260
+                : 150
+              : 190;
+      this.structureStates.set(s.id, {
+        id: s.id,
+        hp: maxHp,
+        maxHp,
+        destroyed: false,
+        hitFlash: 0,
+        shakeTimer: 0,
+      });
+    }
+  }
+
+  public getActiveStructures(): StageStructure[] {
+    return STAGE_MAP[this.stageId].structures.filter(
+      (s) => !this.structureStates.get(s.id)?.destroyed
+    );
+  }
+
+  private spawnDebrisBurst(
+    x: number,
+    z: number,
+    y: number,
+    color: string,
+    accent: string,
+    count: number
+  ): void {
+    for (let i = 0; i < count; i++) {
+      if (this.particles.length > 360) this.particles.shift();
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 95 + Math.random() * 290;
+      this.particles.push({
+        x: x + (Math.random() - 0.5) * 44,
+        z: z + (Math.random() - 0.5) * 26,
+        y: y + (Math.random() - 0.5) * 28,
+        vx: Math.cos(ang) * spd,
+        vz: (Math.random() - 0.5) * 90,
+        vy: 140 + Math.random() * 340,
+        size: 7 + Math.random() * 9,
+        color: i % 3 === 0 ? accent : color,
+        alpha: 1,
+        life: 0.65 + Math.random() * 0.45,
+        maxLife: 1.1,
+        gravity: 1120,
+        kind: 'debris',
+        rot: Math.random() * Math.PI * 2,
+        vrot: (Math.random() - 0.5) * 14,
+      });
+    }
+  }
+
+  private damageStructure(
+    s: StageStructure,
+    rawDmg: number,
+    hitX: number,
+    hitZ: number,
+    hitY: number,
+    mult = 1.0
+  ): void {
+    const st = this.structureStates.get(s.id);
+    if (!st || st.destroyed) return;
+    const dmg = Math.max(8, Math.round(rawDmg * mult));
+    st.hp = Math.max(0, st.hp - dmg);
+    st.hitFlash = 0.14;
+    st.shakeTimer = 0.22;
+    this.spawnDebrisBurst(hitX, hitZ, hitY, s.frontColor, s.accentColor, 6);
+
+    if (st.hp <= 0) {
+      this.shatterStructure(s, st);
+    }
+  }
+
+  private shatterStructure(s: StageStructure, st: StructureRuntimeState): void {
+    if (st.destroyed) return;
+    st.destroyed = true;
+    st.hp = 0;
+    this.structuresBroken++;
+
+    const cx = s.x + s.width * 0.5;
+    const cz = (s.zMin + s.zMax) * 0.5;
+    const baseH = s.baseHeight ?? 0;
+    const cy = baseH + Math.max(24, (s.height - baseH) * 0.5);
+
+    this.spawnDebrisBurst(cx, cz, cy, s.frontColor, s.accentColor, 26);
+    this.spawnRingBurst(cx, cz, cy, s.accentColor, Math.min(185, s.width * 0.46));
+    this.spawnRingBurst(cx, cz, cy, '#FEF08A', Math.min(125, s.width * 0.32));
+    this.addCameraShake(14);
+    this.spawnCallout(`${s.label} 崩塌!`, cx, cz - s.height - 34, '#F59E0B', 1.28, '秘宝现世!');
+    this.recordFx({ k: 'shatter', x: cx, z: cz, y: cy, c: s.frontColor, txt: s.label });
+    if (!this.isDemoMode) soundEngine.playWallBounce();
+
+    // Drop a bonus Weapon or Buff Orb from the shattered wreckage!
+    if (Math.random() < 0.58 && this.items.length < 7) {
+      const pool: WeaponType[] = ['broadsword', 'bat', 'boomerang', 'crate'];
+      const chosen = pool[Math.floor(Math.random() * pool.length)];
+      this.spawnItem(chosen, cx, cz, false);
+      const newest = this.items[this.items.length - 1];
+      if (newest) {
+        newest.y = Math.max(24, s.height + 16);
+        newest.vy = 260;
+        newest.vx = (Math.random() - 0.5) * 140;
+      }
+    } else if (this.buffDrops.length < 4) {
+      this.spawnRandomBuffDrop(cx, cz, Math.max(36, s.height + 32));
+    }
+
+    // If a grand stage collapses, collapse any upper_deck stacked directly atop it!
+    if (s.kind === 'grand_stage') {
+      for (const other of STAGE_MAP[this.stageId].structures) {
+        if (other.kind !== 'upper_deck') continue;
+        const otherSt = this.structureStates.get(other.id);
+        if (!otherSt || otherSt.destroyed) continue;
+        const overlapsX = other.x < s.x + s.width && other.x + other.width > s.x;
+        if (overlapsX) {
+          this.shatterStructure(other, otherSt);
+        }
+      }
+    }
+  }
+
+  private damageStructuresInRadius(
+    cx: number,
+    cz: number,
+    cy: number,
+    radius: number,
+    dmg: number,
+    mult = 1.0
+  ): void {
+    const active = this.getActiveStructures();
+    for (const s of active) {
+      const clampedX = Math.max(s.x, Math.min(s.x + s.width, cx));
+      const clampedZ = Math.max(s.zMin, Math.min(s.zMax, cz));
+      const baseH = s.isOneWay ? Math.max(0, s.height - 28) : (s.baseHeight ?? 0);
+      const clampedY = Math.max(baseH, Math.min(s.height, cy));
+      const dist = Math.hypot(clampedX - cx, (clampedZ - cz) * 1.25, clampedY - cy);
+      if (dist <= radius) {
+        this.damageStructure(s, dmg, clampedX, clampedZ, clampedY, mult);
+      }
+    }
   }
 
   private createFighter(
@@ -466,7 +659,14 @@ export class CombatEngine {
       absorbEnergy: 0,
       maxAbsorbEnergy: 240,
       guardHoldTimer: 0,
+      awakenGauge: 0,
+      awakenTimer: 0,
+      maxAwakenDuration: 10,
+      orbitAngle: 0,
+      spellCastCounter: 0,
       lockedTargetUid: null,
+      dashCooldown: 0,
+      primaryShotCooldown: 0,
       animTime: Math.random() * 4,
       afterimages: [],
       bufferedAction: null,
@@ -512,11 +712,25 @@ export class CombatEngine {
   }
 
   public triggerPlayerSkill(
-    action: 'SKILL_FWD' | 'SKILL_UP' | 'SKILL_DOWN' | 'REBOUND'
+    action: 'PRIMARY' | 'DASH' | 'SKILL_FWD' | 'SKILL_UP' | 'SKILL_DOWN' | 'REBOUND' | 'AWAKEN'
   ): void {
     if (this.phase !== 'FIGHT' || this.isDemoMode) return;
     const p1 = this.fighters.find((f) => f.team === 0 && f.state !== 'KO');
     if (!p1) return;
+    if (action === 'AWAKEN') {
+      if (p1.awakenGauge >= 100 && p1.awakenTimer <= 0) {
+        this.activateAwakenForm(p1);
+      } else if (p1.awakenTimer <= 0) {
+        this.spawnCallout(
+          `法相蓄能 ${Math.floor(p1.awakenGauge)}%`,
+          p1.x,
+          p1.z - p1.y - 96,
+          '#FDE047',
+          0.9
+        );
+      }
+      return;
+    }
     if (action === 'REBOUND') {
       if (p1.absorbEnergy >= 15) {
         this.triggerAbsorbRebound(p1);
@@ -535,7 +749,93 @@ export class CombatEngine {
     ) {
       return;
     }
+    if (action === 'DASH') {
+      this.performFlashDash(p1, createEmptyInput());
+      return;
+    }
+    if (action === 'PRIMARY') {
+      this.fireImmortalPrimaryShot(p1, createEmptyInput());
+      return;
+    }
     this.tryExecuteSkill(p1, action);
+  }
+
+  private activateAwakenForm(f: FighterEntity): void {
+    f.awakenGauge = 0;
+    f.awakenTimer = f.maxAwakenDuration;
+    f.mp = f.maxMp;
+    f.guard = f.maxGuard;
+    f.airHoverEnergy = f.maxAirHoverEnergy;
+    f.airJumpsUsed = 0;
+    f.invulnTimer = Math.max(f.invulnTimer, 0.9);
+    f.superArmorTimer = Math.max(f.superArmorTimer, 2.5);
+    f.vy = Math.max(f.vy, 280);
+
+    // Push back nearby foes & clear nearby enemy projectiles in a golden explosion!
+    for (const e of this.fighters) {
+      if (e.team === f.team || e.state === 'KO') continue;
+      const dist = Math.hypot(e.x - f.x, (e.z - f.z) * 1.4, (e.y - f.y) * 0.7);
+      if (dist < 260) {
+        this.applyHit({
+          attacker: f,
+          target: e,
+          damage: 65,
+          kbX: (e.x >= f.x ? 1 : -1) * 520,
+          kbY: 420,
+          guardDmg: 80,
+          hitstop: 0.08,
+          isHeavy: true,
+          weaponType: null,
+          isOtgHit: e.state === 'KNOCKDOWN',
+        });
+      }
+    }
+
+    this.triggerSpellCinematic(f, '九霄法相真身', 'gold', 1.38, 0.14, 18);
+    this.spawnRingBurst(f.x, f.z, f.y + 46, '#FDE047', 210);
+    this.spawnCallout(
+      '九霄法相真身 · 降临!',
+      f.x,
+      f.z - f.y - 110,
+      '#FEF08A',
+      1.42,
+      '无限御空 · 仙术零耗 · 诛仙光炮'
+    );
+    this.recordFx({ k: 'awaken', x: f.x, z: f.z, y: f.y + 46, c: '#FDE047', txt: '九霄法相真身' });
+    if (!this.isDemoMode) soundEngine.playWaveClear();
+  }
+
+  private rollWaveEvent(waveNum: number): WaveEventInfo | null {
+    if (waveNum < 2) return null;
+    const specs: Record<WaveEventType, WaveEventInfo> = {
+      spirit_surge: {
+        type: 'spirit_surge',
+        name: '灵潮暴走',
+        description: '灵力回复 +140%，尽情倾泻九霄飞剑对轰！',
+        color: '#38BDF8',
+      },
+      tribulation_storm: {
+        type: 'tribulation_storm',
+        name: '九霄天劫',
+        description: '高空周期落下渡劫神雷，走位借天雷轰杀强敌！',
+        color: '#FACC15',
+      },
+      sky_treasure: {
+        type: 'sky_treasure',
+        name: '秘宝仙雨',
+        description: '云巅天降大量随机仙缘灵珠与丹药！',
+        color: '#34D399',
+      },
+      danmaku_raid: {
+        type: 'danmaku_raid',
+        name: '魔修齐射',
+        description: '强敌齐射三连扇形灵波，正是灵波对轰与盾反良机！',
+        color: '#F43F5E',
+      },
+    };
+    const cycle: WaveEventType[] = ['spirit_surge', 'danmaku_raid', 'sky_treasure', 'tribulation_storm'];
+    const chosen = cycle[(waveNum - 2) % cycle.length];
+    return specs[chosen];
   }
 
   private setupVersusRound(roundNum: number): void {
@@ -543,23 +843,26 @@ export class CombatEngine {
     this.phase = 'FIGHT';
     this.matchTimer = 99;
     this.transitionTimer = 0;
+    this.waveEvent = null;
     this.cameraX = (WORLD_WIDTH - ARENA_WIDTH) / 2;
     this.cameraY = 0;
     this.resetWorldArrays();
 
+    const cx = WORLD_WIDTH * 0.5;
     const p2IsHuman = this.mode === 'P2P' || (this.mode === 'LOCAL_VS' && this.localSubMode === 'LOCAL_2P');
-    const p1 = this.createFighter(this.p1FighterId, 0, 0, 1140, 616, 1, true, false);
-    const p2 = this.createFighter(this.p2FighterId, 1, 1, 1740, 616, -1, p2IsHuman, false);
+    const p1 = this.createFighter(this.p1FighterId, 0, 0, cx - 280, 616, 1, true, false);
+    const p2 = this.createFighter(this.p2FighterId, 1, 1, cx + 280, 616, -1, p2IsHuman, false);
     this.fighters = [p1, p2];
 
-    // Spawn classic Kunio-kun / LF2 starting props on the Grand Stage & courtyard!
     const pool: WeaponType[] = ['broadsword', 'bat', 'boomerang', 'crate'];
     const first = pool[Math.floor(Math.random() * pool.length)];
     const second = pool[(pool.indexOf(first) + 1 + Math.floor(Math.random() * 2)) % pool.length];
-    this.spawnItem(first, 1440, 535); // right on top of the Grand Stage!
-    this.spawnItem(second, 1440, 636); // courtyard center
-    this.spawnItem('crate', 440, 515); // left platform
-    this.spawnItem('bat', 2380, 515); // right building roof
+    this.spawnItem(first, cx - 90, 535);
+    this.spawnItem(second, cx + 90, 636);
+    this.spawnItem('boomerang', cx - 950, 535);
+    this.spawnItem('broadsword', cx + 950, 535);
+    this.spawnItem('crate', cx - 1950, 520);
+    this.spawnItem('bat', cx + 1950, 520);
     this.itemSpawnTimer = 5.5;
 
     this.setBanner(`ROUND ${roundNum} · FIGHT!`, 1.4);
@@ -571,15 +874,20 @@ export class CombatEngine {
     this.matchTimer = 120;
     this.transitionTimer = 0;
     this.projectiles = [];
+    this.vortexes = [];
+    this.skyHazards = [];
     this.slashArcs = [];
+    this.waveEvent = this.rollWaveEvent(waveNum);
+    this.hazardTimer = 2.8;
+    this.eventRainTimer = 3.2;
 
+    const cx = WORLD_WIDTH * 0.5;
     let p1 = this.fighters.find((f) => f.team === 0);
     if (fullResetP1 || !p1) {
       this.resetWorldArrays();
-      p1 = this.createFighter(this.p1FighterId, 0, 0, 1180, 616, 1, true, false, 1.15);
+      p1 = this.createFighter(this.p1FighterId, 0, 0, cx - 260, 616, 1, true, false, 1.15);
       this.cameraX = Math.max(0, Math.min(WORLD_WIDTH - ARENA_WIDTH, p1.x - ARENA_WIDTH * 0.42));
     } else {
-      // Carry over P1 seamlessly in place (or softly nudge inside safe zone) with wave reward!
       p1.x = Math.max(260, Math.min(WORLD_WIDTH - 260, p1.x));
       p1.hp = Math.min(p1.maxHp, Math.round(p1.hp + p1.maxHp * 0.32));
       p1.displayHp = p1.hp;
@@ -597,6 +905,7 @@ export class CombatEngine {
     const rosterIds: FighterId[] = FIGHTER_LIST.map((f) => f.id);
     const isBossWave = waveNum % 5 === 0;
     const anchorX = p1.x;
+    const evSuffix = this.waveEvent ? ` · 天象【${this.waveEvent.name}】` : '';
 
     if (isBossWave) {
       const bossId: FighterId = waveNum % 10 === 0 ? 'blaze' : 'titan';
@@ -630,7 +939,7 @@ export class CombatEngine {
           0.6
         )
       );
-      this.setBanner(`WAVE ${waveNum} · BOSS 降临!`, 1.8);
+      this.setBanner(`第 ${waveNum} 重劫 · BOSS 降临${evSuffix}`, 1.9);
     } else {
       const count = waveNum <= 2 ? 1 : waveNum <= 6 ? 2 : 3;
       const hpScale = count === 1 ? 0.82 + waveNum * 0.08 : 0.62 + waveNum * 0.05;
@@ -664,21 +973,23 @@ export class CombatEngine {
         }
         enemies.push(e);
       }
-      this.setBanner(`WAVE ${waveNum} · 迎战!`, 1.5);
+      this.setBanner(`第 ${waveNum} 重劫 · 迎战${evSuffix}`, 1.7);
     }
 
     this.fighters = [p1, ...enemies];
 
-    // Drop weapons on the Grand Stage & nearby campus zones!
+    // Drop weapons across the expanded 6400px sky-and-palace arena
     const weapons: WeaponType[] = ['broadsword', 'bat', 'boomerang', 'crate'];
-    this.spawnItem(weapons[waveNum % weapons.length], 1440, 535);
-    this.spawnItem(weapons[(waveNum + 2) % weapons.length], Math.max(220, Math.min(WORLD_WIDTH - 220, anchorX + 260)), 625);
+    this.spawnItem(weapons[waveNum % weapons.length], cx, 535);
+    this.spawnItem(weapons[(waveNum + 1) % weapons.length], Math.max(260, Math.min(WORLD_WIDTH - 260, anchorX + 260)), 625);
+    this.spawnItem(weapons[(waveNum + 2) % weapons.length], cx - 920, 540);
+    this.spawnItem(weapons[(waveNum + 3) % weapons.length], cx + 920, 540);
     if (waveNum >= 2) {
-      this.spawnItem('crate', 400, 515);
-      this.spawnItem('bat', 2380, 515);
+      this.spawnItem('crate', cx - 1980, 520);
+      this.spawnItem('bat', cx + 1980, 520);
     }
     if (waveNum >= 3 && p1.hp < p1.maxHp * 0.72) {
-      this.spawnItem('hp_potion', 1440, 575);
+      this.spawnItem('hp_potion', cx, 575);
     }
     this.itemSpawnTimer = 5.0;
   }
@@ -815,11 +1126,17 @@ export class CombatEngine {
       this.matchTimer = Math.max(0, this.matchTimer - simDt);
     }
 
+    // Tick structure hit-flash & tremor timers
+    for (const st of this.structureStates.values()) {
+      if (st.hitFlash > 0) st.hitFlash = Math.max(0, st.hitFlash - dt);
+      if (st.shakeTimer > 0) st.shakeTimer = Math.max(0, st.shakeTimer - dt);
+    }
+
     // Periodic arena prop drops (LF2 brawl atmosphere!)
     this.itemSpawnTimer -= simDt;
     if (this.itemSpawnTimer <= 0) {
-      this.itemSpawnTimer = this.mode === 'SURVIVAL' ? 6.2 : 7.5;
-      if (this.items.length < 4) {
+      this.itemSpawnTimer = this.mode === 'SURVIVAL' ? 6.0 : 7.2;
+      if (this.items.length < 6) {
         this.spawnRandomArenaItem();
       }
     }
@@ -831,6 +1148,7 @@ export class CombatEngine {
           attackPressed: false,
           jumpPressed: false,
           defendPressed: false,
+          dashPressed: false,
           skillFwdPressed: false,
           skillUpPressed: false,
           skillDownPressed: false,
@@ -846,7 +1164,7 @@ export class CombatEngine {
           ? 0.7
           : 0.65;
 
-    const structures = STAGE_MAP[this.stageId].structures;
+    const structures = this.getActiveStructures();
     const stageBuffPadPos = this.getStageBuffPadPos();
 
     for (const f of this.fighters) {
@@ -889,6 +1207,10 @@ export class CombatEngine {
     this.enforceVersusCameraLeash();
     this.updateItems(simDt);
     this.updateBuffsAndDrops(simDt);
+    this.updateOrbitSwords(simDt);
+    this.updateVortexes(simDt);
+    this.updateSkyHazards(simDt);
+    this.updateWaveEventsAndMeteors(simDt);
     this.updateProjectiles(simDt);
     this.updateCamera(simDt);
     this.checkMatchConditions();
@@ -896,7 +1218,7 @@ export class CombatEngine {
 
   public getStageBuffPadPos(): StageBuffPadGoal | null {
     if (this.stageBuffCooldown > 0) return null;
-    const pad = STAGE_MAP[this.stageId].structures.find((s) => s.grantsBuffPad);
+    const pad = this.getActiveStructures().find((s) => s.grantsBuffPad);
     if (!pad) return null;
     return {
       x: pad.x + pad.width * 0.5,
@@ -949,24 +1271,32 @@ export class CombatEngine {
   }
 
   private updateBuffsAndDrops(dt: number): void {
-    // 1. Tick Stage Buff Pad recharge & claim check (Layer 2 Upper Stage!)
+    // 1. Tick Stage Buff Pad recharge & claim check (Both 2F Grand Stage Altar AND Nine-Heavens Summit Cloud Altar!)
     if (this.stageBuffCooldown > 0) {
       this.stageBuffCooldown = Math.max(0, this.stageBuffCooldown - dt);
     } else {
-      const padStruct = STAGE_MAP[this.stageId].structures.find((s) => s.grantsBuffPad);
-      if (padStruct) {
+      const padStructs = this.getActiveStructures().filter((s) => s.grantsBuffPad);
+      let granted = false;
+      for (const padStruct of padStructs) {
+        if (granted) break;
         const padCx = padStruct.x + padStruct.width * 0.5;
         const padCz = (padStruct.zMin + padStruct.zMax) * 0.5;
         for (const f of this.fighters) {
           if (f.state === 'KO') continue;
           if (
-            f.y >= padStruct.height - 14 &&
-            Math.abs(f.x - padCx) < 76 &&
-            Math.abs(f.z - padCz) < 36
+            Math.abs(f.y - padStruct.height) < 34 &&
+            Math.abs(f.x - padCx) < 92 &&
+            Math.abs(f.z - padCz) < 42
           ) {
             const type: BuffType = BUFF_TYPES[Math.floor(Math.random() * BUFF_TYPES.length)];
             this.grantBuffToFighter(f, type, true);
-            this.stageBuffCooldown = 11.5;
+            if (padStruct.height > 700 && f.awakenTimer <= 0) {
+              // Bonus Awaken energy for soaring all the way to the Nine-Heavens Cloud Summit Altar!
+              f.awakenGauge = Math.min(100, f.awakenGauge + 25);
+              this.spawnCallout('九霄云巅赐福 · 法相 +25%', f.x, f.z - f.y - 122, '#FEF08A', 1.1);
+            }
+            this.stageBuffCooldown = 10.5;
+            granted = true;
             break;
           }
         }
@@ -1030,7 +1360,7 @@ export class CombatEngine {
   }
 
   public getFloorHeightAt(x: number, z: number, currentY: number, vy = 0): number {
-    const structures = STAGE_MAP[this.stageId].structures;
+    const structures = this.getActiveStructures();
     let bestH = 0;
     for (let i = 0; i < structures.length; i++) {
       const s = structures[i];
@@ -1133,17 +1463,38 @@ export class CombatEngine {
     f.squashX += (1 - f.squashX) * Math.min(1, dt * 16);
     f.squashY += (1 - f.squashY) * Math.min(1, dt * 16);
 
-    // Passive MP, Guard regeneration & Active Buff tick (generous Xianxia灵力 recovery!)
+    // Passive MP, Guard regeneration, Orbiting Sword rotation & Awaken Avatar tick
     if (f.state !== 'KO') {
+      f.orbitAngle += dt * 3.8;
       const locked = this.findAutoLockTarget(f);
       f.lockedTargetUid = locked ? locked.uid : null;
 
-      const furyBonus = f.activeBuff?.type === 'fury' ? 20 : 0;
-      const spiritSeaBonus = this.getUpgradeLevel(f, 'spirit_sea') * 5.0;
-      f.mp = Math.min(
-        f.maxMp,
-        f.mp + ((f.state === 'IDLE' ? 13.0 : 9.0) + furyBonus + spiritSeaBonus) * dt
-      );
+      if (f.awakenTimer > 0) {
+        f.awakenTimer = Math.max(0, f.awakenTimer - dt);
+        f.mp = f.maxMp;
+        f.airHoverEnergy = f.maxAirHoverEnergy;
+        f.airJumpsUsed = 0;
+        if (this.frameCount % 4 === 0) {
+          f.afterimages.push({
+            x: f.x,
+            z: f.z,
+            y: f.y,
+            facing: f.facing,
+            state: f.state,
+            alpha: 0.42,
+            color: '#FDE047',
+          });
+        }
+      } else {
+        const furyBonus = f.activeBuff?.type === 'fury' ? 20 : 0;
+        const spiritSeaBonus = this.getUpgradeLevel(f, 'spirit_sea') * 5.0;
+        const surgeMult = this.waveEvent?.type === 'spirit_surge' ? 2.4 : 1.0;
+        f.mp = Math.min(
+          f.maxMp,
+          f.mp + ((f.state === 'IDLE' ? 13.0 : 9.0) + furyBonus + spiritSeaBonus) * surgeMult * dt
+        );
+      }
+
       if (f.state !== 'DEFEND' && f.state !== 'DIZZY') {
         f.guard = Math.min(f.maxGuard, f.guard + 20 * dt);
         f.guardHoldTimer = 0;
@@ -1163,6 +1514,8 @@ export class CombatEngine {
     if (f.invulnTimer > 0) f.invulnTimer = Math.max(0, f.invulnTimer - dt);
     if (f.superArmorTimer > 0) f.superArmorTimer = Math.max(0, f.superArmorTimer - dt);
     if (f.comboWindowTimer > 0) f.comboWindowTimer = Math.max(0, f.comboWindowTimer - dt);
+    if (f.dashCooldown > 0) f.dashCooldown = Math.max(0, f.dashCooldown - dt);
+    if (f.primaryShotCooldown > 0) f.primaryShotCooldown = Math.max(0, f.primaryShotCooldown - dt);
     if (f.comboResetTimer > 0) {
       f.comboResetTimer -= dt;
       if (f.comboResetTimer <= 0) {
@@ -1211,12 +1564,15 @@ export class CombatEngine {
       f.bufferedAction = lf2Skill;
       f.bufferTimer = 0.14;
     } else if (
-      (inp.defendPressed || inp.jumpPressed) &&
+      (inp.defendPressed || inp.jumpPressed || inp.dashPressed) &&
       (f.state === 'LAUNCHED' || f.state === 'KNOCKDOWN')
     ) {
-      // Generous Ukemi trigger: either L (Defend) or K (Jump) rolls out safely!
+      // Generous Ukemi trigger: L (Defend), K (Jump), or Shift/Space (Dash) rolls out safely!
       f.bufferedAction = 'UKEMI';
       f.bufferTimer = 0.28;
+    } else if (inp.dashPressed) {
+      f.bufferedAction = 'DASH';
+      f.bufferTimer = 0.14;
     } else if (inp.attackPressed) {
       f.bufferedAction = 'ATTACK';
       f.bufferTimer = 0.13;
@@ -1302,6 +1658,33 @@ export class CombatEngine {
         break;
       }
 
+      case 'DASH': {
+        if (this.frameCount % 2 === 0) {
+          f.afterimages.push({
+            x: f.x,
+            z: f.z,
+            y: f.y,
+            facing: f.facing,
+            state: 'DASH',
+            alpha: 0.64,
+            color: f.awakenTimer > 0 ? '#FDE047' : profile.palette.aura,
+          });
+        }
+        // Allow firing J ranged shot right out of the tail end of a Flash-Step!
+        if (f.bufferedAction === 'ATTACK' && f.stateTimer >= f.stateDuration * 0.55) {
+          this.fireImmortalPrimaryShot(f, inp);
+          break;
+        }
+        if (f.stateTimer >= f.stateDuration) {
+          const fl = this.getFloorHeightAt(f.x, f.z, f.y + 4, f.vy);
+          f.state = f.y - fl > 6 ? 'JUMP' : 'IDLE';
+          f.stateTimer = 0;
+          f.vx *= 0.36;
+          f.vz *= 0.36;
+        }
+        break;
+      }
+
       case 'PICKUP':
       case 'DRINK':
       case 'THROW': {
@@ -1324,14 +1707,20 @@ export class CombatEngine {
       case 'SKILL_DOWN': {
         this.processAttackActiveFrames(f, dt);
 
-        // Allow combo cancel into next chain hit, aerial combo, Qinggong jump, or immortal skill!
+        // Flash-Step cancel out of any cast recovery!
+        if (f.bufferedAction === 'DASH' && f.hitRegistered && f.dashCooldown <= 0) {
+          this.performFlashDash(f, inp);
+          break;
+        }
+
+        // Allow seamless cancel into immortal skills, Qinggong jump, or rapid J ranged fire!
         if (
           f.hitRegistered &&
           (f.state === 'ATTACK_1' ||
             f.state === 'ATTACK_2' ||
             f.state === 'ATTACK_3' ||
             f.state === 'JUMP_ATTACK') &&
-          f.stateTimer >= f.stateDuration * 0.52
+          f.stateTimer >= f.stateDuration * 0.45
         ) {
           if (
             f.bufferedAction === 'SKILL_FWD' ||
@@ -1341,22 +1730,12 @@ export class CombatEngine {
             this.tryExecuteSkill(f, f.bufferedAction);
             break;
           }
-          if (f.state === 'JUMP_ATTACK') {
-            if (f.bufferedAction === 'JUMP' && f.airJumpsUsed < f.maxAirJumps) {
-              this.performQinggongAirJump(f, inp);
-              break;
-            }
-            if (f.bufferedAction === 'ATTACK' && f.airComboCount < 3) {
-              f.bufferedAction = null;
-              f.airComboCount++;
-              f.vy = Math.max(f.vy, 230);
-              f.airHangTimer = 0.16;
-              this.enterAttackState(f, 'JUMP_ATTACK', 0.27);
-              if (!this.isDemoMode) soundEngine.playWhoosh(1.25 + f.airComboCount * 0.08);
-              break;
-            }
-          } else if (f.bufferedAction === 'ATTACK') {
-            this.startNextComboAttack(f, inp);
+          if (f.bufferedAction === 'JUMP' && f.airJumpsUsed < f.maxAirJumps) {
+            this.performQinggongAirJump(f, inp);
+            break;
+          }
+          if (f.bufferedAction === 'ATTACK' && f.primaryShotCooldown <= 0) {
+            this.fireImmortalPrimaryShot(f, inp);
             break;
           }
         }
@@ -1373,9 +1752,9 @@ export class CombatEngine {
       case 'JUMP': {
         // Qinggong Air Steering (graceful & responsive sky control!)
         const qgSpd = 1 + this.getUpgradeLevel(f, 'qinggong_wing') * 0.1;
-        const spdBuff = f.activeBuff?.type === 'spd' ? 1.24 : 1.0;
-        const airSpeed = profile.moveSpeed * 1.04 * qgSpd * spdBuff;
-        const maxAirVx = profile.runSpeed * 1.02 * qgSpd * spdBuff;
+        const spdBuff = (f.activeBuff?.type === 'spd' ? 1.24 : 1.0) * (f.awakenTimer > 0 ? 1.35 : 1.0);
+        const airSpeed = profile.moveSpeed * 1.06 * qgSpd * spdBuff;
+        const maxAirVx = profile.runSpeed * 1.04 * qgSpd * spdBuff;
         if (inp.left) {
           f.vx = Math.max(f.vx - airSpeed * 4.8 * dt, -maxAirVx);
           f.facing = -1;
@@ -1387,8 +1766,14 @@ export class CombatEngine {
         else if (inp.down) f.vz = profile.moveSpeed * 0.65 * qgSpd;
         else f.vz *= 0.85;
 
+        // -1. Mid-Air Flash-Step (空中闪身瞬移!)
+        if (f.bufferedAction === 'DASH' && f.dashCooldown <= 0) {
+          this.performFlashDash(f, inp);
+          break;
+        }
+
         // 0. Mid-Air Guard / Absorb Shield (空中亦可施展乾坤护盾吸收反弹!)
-        if (inp.defend && !(f.weapon && WEAPON_SPECS[f.weapon.type].isHeavy)) {
+        if (inp.defend) {
           f.state = 'DEFEND';
           f.stateTimer = 0;
           f.guardHoldTimer = 0;
@@ -1415,20 +1800,9 @@ export class CombatEngine {
           break;
         }
 
-        // 3. Multi-Hit Auto-Locked Aerial Sword Slash (空中自动锁敌连斩)
+        // 3. Mid-Air Immortal Ranged Primary Attack (J = 空中御气远程连射 / 法宝变招!)
         if (f.bufferedAction === 'ATTACK') {
-          f.bufferedAction = null;
-          const lockT = this.findAutoLockTarget(f);
-          if (lockT && !inp.left && !inp.right) {
-            f.facing = lockT.x >= f.x ? 1 : -1;
-          }
-          f.airComboCount++;
-          if (f.airComboCount <= 4) {
-            f.vy = Math.max(f.vy, 240);
-            f.airHangTimer = 0.22;
-          }
-          this.enterAttackState(f, 'JUMP_ATTACK', 0.27);
-          if (!this.isDemoMode) soundEngine.playWhoosh(1.2);
+          this.fireImmortalPrimaryShot(f, inp);
         }
         break;
       }
@@ -1442,6 +1816,11 @@ export class CombatEngine {
         if (f.y - flNow > 10 && f.airHoverEnergy > 0) {
           f.vy = Math.max(f.vy, -18);
           f.airHangTimer = 0.1;
+        }
+        // Flash-Step directly out of Guard!
+        if (f.bufferedAction === 'DASH' && f.dashCooldown <= 0) {
+          this.performFlashDash(f, inp);
+          break;
         }
         // Pressing J while holding guard unleashes Absorbed Rebound Blast immediately!
         if (inp.attackPressed && f.absorbEnergy >= 15) {
@@ -1505,32 +1884,27 @@ export class CombatEngine {
 
   private handleNeutralInput(f: FighterEntity, inp: InputState, dt: number): void {
     const profile = FIGHTER_ROSTER[f.fighterId];
-    const carryHeavySlow =
-      f.weapon && WEAPON_SPECS[f.weapon.type].isHeavy && f.fighterId !== 'titan' ? 0.72 : 1.0;
 
-    // 1. Throw heavy crate or boomerang via SKILL_FWD if holding throwable, otherwise cast Skill
+    // 0. 1-Tap Immortal Flash-Step (Shift / Space 闪身!)
+    if (f.bufferedAction === 'DASH' && f.dashCooldown <= 0) {
+      this.performFlashDash(f, inp);
+      return;
+    }
+
+    // 1. Immortal Skills (U / I / O — weapon automatically transforms U & O!)
     if (
       f.bufferedAction === 'SKILL_FWD' ||
       f.bufferedAction === 'SKILL_UP' ||
       f.bufferedAction === 'SKILL_DOWN'
     ) {
-      if (
-        f.bufferedAction === 'SKILL_FWD' &&
-        f.weapon &&
-        (f.weapon.type === 'crate' || f.weapon.type === 'boomerang' || f.state === 'RUN')
-      ) {
-        f.bufferedAction = null;
-        this.throwHeldWeapon(f);
-        return;
-      }
       if (this.tryExecuteSkill(f, f.bufferedAction)) {
         return;
       }
       f.bufferedAction = null;
     }
 
-    // 2. Defend (cannot defend while carrying heavy crate)
-    if (inp.defend && !(f.weapon && WEAPON_SPECS[f.weapon.type].isHeavy)) {
+    // 2. Defend (乾坤护盾 — works even while holding any Dharma Artifact!)
+    if (inp.defend) {
       f.state = 'DEFEND';
       f.stateTimer = 0;
       f.guardHoldTimer = 0;
@@ -1550,7 +1924,7 @@ export class CombatEngine {
       f.stateTimer = 0;
       f.airJumpsUsed = 0;
       f.airComboCount = 0;
-      f.vy = profile.jumpForce * carryHeavySlow * jumpMult;
+      f.vy = profile.jumpForce * jumpMult;
       f.squashX = 0.82;
       f.squashY = 1.24;
       this.spawnDustBurst(f.x, f.z, 5);
@@ -1558,51 +1932,24 @@ export class CombatEngine {
       return;
     }
 
-    // 4. Attack / Pickup / Throw Crate / OTG Ground Pursuit
+    // 4. J = Immortal Ranged Primary Attack (神仙御气远程主攻 / 拾取法宝自动变招!)
     if (f.bufferedAction === 'ATTACK') {
-      f.bufferedAction = null;
-
-      // Carrying heavy crate -> attack throws it!
-      if (f.weapon && WEAPON_SPECS[f.weapon.type].isHeavy) {
-        this.throwHeldWeapon(f);
-        return;
-      }
-
-      // Check nearby grounded item to pick up
-      const nearbyItem = this.findNearestPickupItem(f);
-      if (nearbyItem) {
-        this.pickupItem(f, nearbyItem);
-        return;
-      }
-
-      // Running attack (or throw weapon if running + holding boomerang)
-      if (f.state === 'RUN') {
-        if (f.weapon && f.weapon.type === 'boomerang') {
-          this.throwHeldWeapon(f);
+      // If standing right on a different grounded weapon and holding Down, quick-swap it!
+      if (inp.down) {
+        const nearbyItem = this.findNearestPickupItem(f);
+        if (nearbyItem) {
+          f.bufferedAction = null;
+          this.pickupItem(f, nearbyItem);
           return;
         }
-        this.enterAttackState(f, 'RUN_ATTACK', 0.36);
-        f.vx = f.facing * (profile.runSpeed * 1.15 * spdMult);
-        if (!this.isDemoMode) soundEngine.playWhoosh(0.9);
-        return;
       }
-
-      // OTG Ground Pursuit if holding Down or enemy is knocked down right in front!
-      const downedTarget = this.findNearbyDownedEnemy(f);
-      if (downedTarget && (inp.down || Math.abs(downedTarget.x - f.x) < 92)) {
-        f.facing = downedTarget.x >= f.x ? 1 : -1;
-        this.enterAttackState(f, 'OTG_ATTACK', 0.34);
-        if (!this.isDemoMode) soundEngine.playWhoosh(0.75);
-        return;
-      }
-
-      this.startNextComboAttack(f, inp);
+      this.fireImmortalPrimaryShot(f, inp);
       return;
     }
 
     // 5. Movement: Double-tap Run or Walk
     const isRunning = f.state === 'RUN';
-    if (inp.runTriggerDir !== 0 && carryHeavySlow > 0.8) {
+    if (inp.runTriggerDir !== 0) {
       f.state = 'RUN';
       f.facing = inp.runTriggerDir;
       f.vx = inp.runTriggerDir * profile.runSpeed * spdMult;
@@ -1614,9 +1961,8 @@ export class CombatEngine {
     const moveZ = (inp.down ? 1 : 0) - (inp.up ? 1 : 0);
 
     if (isRunning) {
-      // Continue running as long as holding same direction
       if (moveX === f.facing) {
-        f.vx = f.facing * profile.runSpeed * carryHeavySlow * spdMult;
+        f.vx = f.facing * profile.runSpeed * spdMult;
         f.vz = moveZ * profile.moveSpeed * 0.65 * spdMult;
         if (this.frameCount % 4 === 0) {
           f.afterimages.push({
@@ -1639,8 +1985,8 @@ export class CombatEngine {
       f.state = 'WALK';
       if (moveX !== 0) f.facing = moveX > 0 ? 1 : -1;
       const diag = moveX !== 0 && moveZ !== 0 ? 0.82 : 1;
-      f.vx = moveX * profile.moveSpeed * diag * carryHeavySlow * spdMult;
-      f.vz = moveZ * profile.moveSpeed * 0.62 * diag * carryHeavySlow * spdMult;
+      f.vx = moveX * profile.moveSpeed * diag * spdMult;
+      f.vz = moveZ * profile.moveSpeed * 0.62 * diag * spdMult;
     } else {
       f.state = 'IDLE';
       f.vx *= Math.pow(0.0008, dt);
@@ -1648,40 +1994,343 @@ export class CombatEngine {
     }
   }
 
-  private startNextComboAttack(f: FighterEntity, inp: InputState): void {
-    if (inp.left) f.facing = -1;
-    else if (inp.right) f.facing = 1;
-    else {
-      // Auto-lock facing toward nearest enemy!
-      const lockT = this.findAutoLockTarget(f);
-      if (lockT) f.facing = lockT.x >= f.x ? 1 : -1;
+  private performFlashDash(f: FighterEntity, inp: InputState): void {
+    if (f.dashCooldown > 0) return;
+    const profile = FIGHTER_ROSTER[f.fighterId];
+    f.bufferedAction = null;
+    f.state = 'DASH';
+    f.stateTimer = 0;
+    f.stateDuration = 0.18;
+    f.dashCooldown = f.awakenTimer > 0 ? 0.35 : 0.62;
+    f.invulnTimer = Math.max(f.invulnTimer, 0.34);
+
+    let dirX = (inp.right ? 1 : 0) - (inp.left ? 1 : 0);
+    const dirZ = (inp.down ? 1 : 0) - (inp.up ? 1 : 0);
+    if (dirX === 0 && dirZ === 0) {
+      dirX = f.facing;
+    }
+    if (dirX !== 0) f.facing = dirX > 0 ? 1 : -1;
+
+    const dashSpd = 1280 * (f.awakenTimer > 0 ? 1.18 : 1.0);
+    const len = Math.max(1, Math.hypot(dirX, dirZ));
+    f.vx = (dirX / len) * dashSpd;
+    f.vz = (dirZ / len) * dashSpd * 0.48;
+
+    const fl = this.getFloorHeightAt(f.x, f.z, f.y + 4, f.vy);
+    if (f.y - fl > 10) {
+      f.vy = Math.max(f.vy, 65);
+      f.airHangTimer = Math.max(f.airHangTimer, 0.28);
     }
 
-    const zephyrWeaponBoost = f.fighterId === 'zephyr' && f.weapon ? 0.86 : 1.0;
-    const nextStep = f.comboWindowTimer > 0 ? (f.comboStep % 4) + 1 : 1;
-    f.comboStep = nextStep;
-    f.comboWindowTimer = 0.55;
+    f.squashX = 1.28;
+    f.squashY = 0.78;
+    for (let k = 0; k < 3; k++) {
+      f.afterimages.push({
+        x: f.x - f.facing * k * 14,
+        z: f.z,
+        y: f.y,
+        facing: f.facing,
+        state: 'DASH',
+        alpha: 0.72 - k * 0.16,
+        color: '#FDE047',
+      });
+    }
+    this.spawnRingBurst(f.x, f.z, f.y + 42, '#FDE047', 68);
+    this.spawnSparkBurst(f.x, f.z, f.y + 42, profile.palette.aura, 12);
+    if (f.slot === 0 && !this.isDemoMode) {
+      this.spawnCallout('闪身!', f.x, f.z - f.y - 88, '#FEF08A', 0.92);
+    }
+    this.recordFx({ k: 'dash', x: f.x, z: f.z, y: f.y + 42, c: profile.palette.aura });
+    if (!this.isDemoMode) soundEngine.playWhoosh(1.55);
+  }
+
+  private consumeWeaponDurability(f: FighterEntity, amount: number): void {
+    if (!f.weapon) return;
+    const spec = WEAPON_SPECS[f.weapon.type];
+    if (spec.isConsumable) return;
+    f.weapon.durability -= amount;
+    if (f.weapon.durability <= 0) {
+      this.spawnSparkBurst(f.x + f.facing * 40, f.z, f.y + 44, spec.color, 18);
+      this.spawnRingBurst(f.x + f.facing * 36, f.z, f.y + 44, spec.accent, 64);
+      this.spawnCallout(`${spec.name} · 灵力耗尽`, f.x, f.z - f.y - 92, '#CBD5E1', 0.95);
+      f.weapon = null;
+    }
+  }
+
+  private fireImmortalPrimaryShot(f: FighterEntity, inp: InputState): void {
     f.bufferedAction = null;
+    if (f.primaryShotCooldown > 0) return;
 
-    const stateMap: Record<number, FighterActionState> = {
-      1: 'ATTACK_1',
-      2: 'ATTACK_2',
-      3: 'ATTACK_3',
-      4: 'ATTACK_4',
+    const profile = FIGHTER_ROSTER[f.fighterId];
+    const weaponType = f.weapon?.type ?? null;
+    const target = this.findAutoLockTarget(f);
+
+    if (inp.left) f.facing = -1;
+    else if (inp.right) f.facing = 1;
+    else if (target) f.facing = target.x >= f.x ? 1 : -1;
+
+    const hasteMult = f.awakenTimer > 0 ? 0.72 : 1.0;
+    const baseCd =
+      weaponType === 'broadsword'
+        ? 0.22
+        : weaponType === 'crate'
+          ? 0.34
+          : weaponType === 'boomerang'
+            ? 0.28
+            : 0.24;
+    f.primaryShotCooldown = baseCd * hasteMult;
+
+    // Enter sleek ranged casting pose with hitRegistered=true (no melee punch hitbox!)
+    f.state = 'ATTACK_1';
+    f.stateTimer = 0;
+    f.stateDuration = Math.min(0.22, f.primaryShotCooldown * 0.92);
+    f.hitRegistered = true;
+    f.vx *= 0.48;
+    f.vz *= 0.48;
+    if (f.invulnTimer > 0.14) f.invulnTimer = 0.14;
+
+    const floorY = this.getFloorHeightAt(f.x, f.z, f.y + 4, f.vy);
+    const isAirborne = f.y - floorY > 14;
+    if (isAirborne) {
+      f.vy = Math.max(f.vy, 75);
+      f.airHangTimer = Math.max(f.airHangTimer, 0.24);
+    }
+
+    const swordMightMult = 1 + this.getUpgradeLevel(f, 'sword_might') * 0.18;
+    const skyMult = isAirborne ? 1 + this.getUpgradeLevel(f, 'sky_mastery') * 0.22 : 1.0;
+    const atkBuffMult = f.activeBuff?.type === 'atk' ? 1.3 : 1.0;
+    const awakenMult = f.awakenTimer > 0 ? 1.3 : 1.0;
+    const dmgScale = profile.attackPower * swordMightMult * skyMult * atkBuffMult * awakenMult * (f.isBoss ? 1.12 : 1.0);
+
+    const originX = f.x + f.facing * 42;
+    const originY = f.y + 48;
+
+    const aimVector = (speed: number, spreadVy = 0, spreadVz = 0) => {
+      if (target) {
+        const dx = target.x - originX;
+        const dz = target.z - f.z;
+        const dy = target.y + 44 - originY;
+        const dist = Math.max(1, Math.hypot(dx, dz, dy));
+        return {
+          vx: (dx / dist) * speed,
+          vz: (dz / dist) * speed * 0.68 + spreadVz,
+          vy: (dy / dist) * speed + spreadVy,
+        };
+      }
+      return { vx: f.facing * speed, vz: spreadVz, vy: spreadVy };
     };
-    const durMap: Record<number, number> = {
-      1: 0.24 * zephyrWeaponBoost,
-      2: 0.25 * zephyrWeaponBoost,
-      3: 0.30 * zephyrWeaponBoost,
-      4: 0.42 * zephyrWeaponBoost,
-    };
 
-    this.enterAttackState(f, stateMap[nextStep], durMap[nextStep]);
-    f.vx = f.facing * (nextStep === 4 ? 190 : 95);
-    f.vz = 0;
+    if (weaponType === 'broadsword') {
+      // 青冥灵剑 -> 青冥三连剑气 (3-way piercing emerald sword fan!)
+      const shots = f.awakenTimer > 0 ? 5 : 3;
+      for (let i = 0; i < shots; i++) {
+        const off = (i - (shots - 1) * 0.5) * 95;
+        const vel = aimVector(820, off);
+        this.projectiles.push({
+          id: nextId('pr'),
+          kind: 'wind_slash',
+          ownerUid: f.uid,
+          ownerTeam: f.team,
+          x: originX,
+          z: f.z,
+          y: originY,
+          vx: vel.vx,
+          vz: vel.vz,
+          vy: vel.vy,
+          radius: 34,
+          damage: Math.round(24 * dmgScale),
+          knockbackX: 210,
+          knockbackY: 160,
+          hitOtg: true,
+          color: '#10B981',
+          accent: '#A7F3D0',
+          life: 1.35,
+          maxLife: 1.35,
+          pierce: true,
+          homing: i === Math.floor(shots / 2),
+          structureDmgMult: 1.2,
+          hitUids: [],
+        });
+      }
+      this.spawnSparkBurst(originX, f.z, originY, '#34D399', 10);
+      if (!this.isDemoMode) soundEngine.playWhoosh(1.32);
+      this.consumeWeaponDurability(f, 1);
+    } else if (weaponType === 'bat') {
+      // 降魔金刚杵 -> 降魔雷印波 (High-impact crackling golden thunder orb!)
+      const shots = f.awakenTimer > 0 ? 2 : 1;
+      for (let i = 0; i < shots; i++) {
+        const vel = aimVector(760, (i - (shots - 1) * 0.5) * 80);
+        this.projectiles.push({
+          id: nextId('pr'),
+          kind: 'thunder_orb',
+          ownerUid: f.uid,
+          ownerTeam: f.team,
+          x: originX,
+          z: f.z,
+          y: originY,
+          vx: vel.vx,
+          vz: vel.vz,
+          vy: vel.vy,
+          radius: 34,
+          damage: Math.round(42 * dmgScale),
+          knockbackX: 390,
+          knockbackY: 290,
+          hitOtg: true,
+          color: '#F59E0B',
+          accent: '#FEF08A',
+          life: 1.5,
+          maxLife: 1.5,
+          pierce: false,
+          homing: true,
+          structureDmgMult: 1.95,
+          hitUids: [],
+        });
+      }
+      this.spawnSparkBurst(originX, f.z, originY, '#FDE047', 12);
+      if (!this.isDemoMode) soundEngine.playWhoosh(0.86);
+      this.consumeWeaponDurability(f, 1);
+    } else if (weaponType === 'boomerang') {
+      // 八卦乾坤圈 -> 飞旋乾坤圈 (Piercing returning Bagua chakram!)
+      const shots = f.awakenTimer > 0 ? 2 : 1;
+      for (let i = 0; i < shots; i++) {
+        const vel = aimVector(790, (i - (shots - 1) * 0.5) * 100);
+        this.projectiles.push({
+          id: nextId('pr'),
+          kind: 'chakram',
+          ownerUid: f.uid,
+          ownerTeam: f.team,
+          x: originX,
+          z: f.z,
+          y: originY,
+          vx: vel.vx,
+          vz: vel.vz,
+          vy: vel.vy,
+          radius: 34,
+          damage: Math.round(30 * dmgScale),
+          knockbackX: 250,
+          knockbackY: 190,
+          hitOtg: true,
+          color: '#06B6D4',
+          accent: '#FDE047',
+          life: 1.7,
+          maxLife: 1.7,
+          pierce: true,
+          homing: false,
+          returning: false,
+          returnTimer: 0.44,
+          structureDmgMult: 1.4,
+          hitUids: [],
+        });
+      }
+      this.spawnSparkBurst(originX, f.z, originY, '#22D3EE', 10);
+      if (!this.isDemoMode) soundEngine.playThrow();
+      this.consumeWeaponDurability(f, 1);
+    } else if (weaponType === 'crate') {
+      // 太古镇魔鼎 -> 镇魔赤焰炮 (Explosive molten cauldron cannonball!)
+      const vel = aimVector(670, 140);
+      this.projectiles.push({
+        id: nextId('pr'),
+        kind: 'cauldron_bomb',
+        ownerUid: f.uid,
+        ownerTeam: f.team,
+        x: originX,
+        z: f.z,
+        y: originY + 8,
+        vx: vel.vx,
+        vz: vel.vz,
+        vy: vel.vy,
+        radius: 36,
+        damage: Math.round(52 * dmgScale),
+        knockbackX: 430,
+        knockbackY: 360,
+        hitOtg: true,
+        color: '#EA580C',
+        accent: '#FDE047',
+        life: 1.65,
+        maxLife: 1.65,
+        pierce: false,
+        homing: false,
+        structureDmgMult: 2.65,
+        hitUids: [],
+      });
+      this.spawnSparkBurst(originX, f.z, originY + 8, '#FB923C', 14);
+      if (!this.isDemoMode) soundEngine.playThrow();
+      this.consumeWeaponDurability(f, 1);
+    } else {
+      // Unarmed Immortal Ranged Primary Attack (0 MP rapid elemental spirit bolts!)
+      const kind: Projectile['kind'] =
+        f.fighterId === 'blaze'
+          ? 'fireball'
+          : f.fighterId === 'frost'
+            ? 'ice_shard'
+            : f.fighterId === 'zephyr'
+              ? 'wind_slash'
+              : 'thunder_orb';
+      const shots = f.awakenTimer > 0 ? 2 : 1;
+      const spd = kind === 'ice_shard' ? 820 : kind === 'wind_slash' ? 780 : 720;
+      for (let i = 0; i < shots; i++) {
+        const vel = aimVector(spd, (i - (shots - 1) * 0.5) * 75);
+        this.projectiles.push({
+          id: nextId('pr'),
+          kind,
+          ownerUid: f.uid,
+          ownerTeam: f.team,
+          x: originX,
+          z: f.z,
+          y: originY,
+          vx: vel.vx,
+          vz: vel.vz,
+          vy: vel.vy,
+          radius: kind === 'wind_slash' ? 32 : 26,
+          damage: Math.round(28 * dmgScale),
+          knockbackX: 230,
+          knockbackY: 170,
+          hitOtg: true,
+          color: f.awakenTimer > 0 ? '#FDE047' : profile.palette.primary,
+          accent: f.awakenTimer > 0 ? '#FFFFFF' : profile.palette.accent,
+          life: 1.4,
+          maxLife: 1.4,
+          pierce: kind === 'wind_slash',
+          homing: true,
+          structureDmgMult: kind === 'thunder_orb' ? 1.45 : 1.0,
+          hitUids: [],
+        });
+      }
+      this.spawnSparkBurst(originX, f.z, originY, profile.palette.aura, 8);
+      if (!this.isDemoMode) soundEngine.playWhoosh(1.18);
+    }
 
-    if (!this.isDemoMode) {
-      soundEngine.playWhoosh(nextStep === 4 ? 0.82 : 1.0 + nextStep * 0.08);
+    // Astral Clone echoes J primary ranged bolts too!
+    const cloneLv = this.getUpgradeLevel(f, 'astral_clone');
+    if (cloneLv >= 1) {
+      const cloneX = f.x - f.facing * 52;
+      const cloneY = f.y + 72;
+      const vel = aimVector(800, 0);
+      this.projectiles.push({
+        id: nextId('pr'),
+        kind: 'ice_shard',
+        ownerUid: f.uid,
+        ownerTeam: f.team,
+        x: cloneX,
+        z: f.z,
+        y: cloneY,
+        vx: vel.vx,
+        vz: vel.vz,
+        vy: vel.vy,
+        radius: 22,
+        damage: Math.round(18 * dmgScale),
+        knockbackX: 160,
+        knockbackY: 120,
+        hitOtg: true,
+        color: '#22D3EE',
+        accent: '#FEF08A',
+        life: 1.25,
+        maxLife: 1.25,
+        pierce: false,
+        homing: true,
+        structureDmgMult: 0.9,
+        hitUids: [],
+      });
     }
   }
 
@@ -1747,7 +2396,10 @@ export class CombatEngine {
     const idx = action === 'SKILL_FWD' ? 0 : action === 'SKILL_UP' ? 1 : 2;
     const spec = profile.skills[idx];
     const hasteLv = this.getUpgradeLevel(f, 'spell_haste');
-    const mpCost = Math.max(6, Math.round(spec.mpCost * Math.max(0.35, 1 - hasteLv * 0.16)));
+    const mpCost =
+      f.awakenTimer > 0
+        ? 0
+        : Math.max(6, Math.round(spec.mpCost * Math.max(0.35, 1 - hasteLv * 0.16)));
 
     if (f.mp < mpCost) {
       if (f.slot === 0 && !this.isDemoMode) {
@@ -1851,23 +2503,31 @@ export class CombatEngine {
     }
 
     const elem = this.getElementForFighter(f.fighterId);
-    const spellTitle = action === 'SKILL_UP' && target ? `缩地 · ${spec.name}` : spec.name;
+    const wSpec = f.weapon ? WEAPON_SPECS[f.weapon.type] : null;
+    const spellTitle =
+      action === 'SKILL_FWD' && wSpec?.uSkillName
+        ? `法宝 · ${wSpec.uSkillName}`
+        : action === 'SKILL_DOWN' && wSpec?.oSkillName
+          ? `法宝 · ${wSpec.oSkillName}`
+          : action === 'SKILL_UP' && target
+            ? `缩地 · ${spec.name}`
+            : spec.name;
 
     // Trigger crisp time-freeze hitstop, directional camera shake, full-screen Bagua/cut-in & lush Xianxia particles!
     if (action === 'SKILL_DOWN') {
-      this.triggerSpellCinematic(f, spellTitle, elem, 1.18, 0.115, 16);
+      this.triggerSpellCinematic(f, spellTitle, wSpec ? 'gold' : elem, 1.18, 0.115, 16);
     } else if (action === 'SKILL_UP') {
       this.triggerSpellCinematic(f, spellTitle, target ? 'gold' : elem, 0.92, 0.075, 12);
     } else {
-      this.triggerSpellCinematic(f, spellTitle, elem, 0.72, 0.055, 9);
+      this.triggerSpellCinematic(f, spellTitle, wSpec ? 'gold' : elem, 0.72, 0.055, 9);
     }
 
-    this.spawnRingBurst(f.x, f.z, f.y + 38, profile.palette.aura, 64);
+    this.spawnRingBurst(f.x, f.z, f.y + 38, wSpec ? wSpec.color : profile.palette.aura, 64);
     this.spawnCallout(
       spellTitle,
       f.x,
       f.z - f.y - 96,
-      profile.palette.accent,
+      wSpec ? wSpec.accent : profile.palette.accent,
       action === 'SKILL_DOWN' ? 1.18 : 0.98
     );
     this.recordFx({
@@ -1875,7 +2535,7 @@ export class CombatEngine {
       x: f.x,
       z: f.z,
       y: f.y + 40,
-      c: profile.palette.aura,
+      c: wSpec ? wSpec.color : profile.palette.aura,
       txt: spellTitle,
     });
     if (!this.isDemoMode) {
@@ -1924,63 +2584,368 @@ export class CombatEngine {
     const atkBuffMultProj = f.activeBuff?.type === 'atk' ? 1.3 : 1.0;
 
     if (f.state === 'SKILL_FWD') {
-      const kind =
-        f.fighterId === 'blaze' || f.fighterId === 'titan'
-          ? 'fireball'
-          : f.fighterId === 'frost'
-            ? 'ice_shard'
-            : 'wind_slash';
+      f.spellCastCounter++;
       const extraSwords = this.getUpgradeLevel(f, 'multi_sword');
-      const totalShots = (f.fighterId === 'frost' ? 2 : 1) + extraSwords;
+      const isEnemyDanmaku = f.team === 1 && this.waveEvent?.type === 'danmaku_raid';
       const target = this.findAutoLockTarget(f);
-      const speed = kind === 'ice_shard' ? 740 : kind === 'wind_slash' ? 680 : 640;
+      const wType = f.weapon?.type ?? null;
+      const baseDmgScale = profile.attackPower * swordMightMult * skyMult * atkBuffMultProj * (f.awakenTimer > 0 ? 1.35 : 1.0);
 
-      for (let sIdx = 0; sIdx < totalShots; sIdx++) {
-        const spreadOffset = (sIdx - (totalShots - 1) * 0.5) * 105;
-        let initVx = f.facing * speed;
-        let initVz = 0;
-        let initVy = spreadOffset;
+      if (wType === 'broadsword') {
+        // 青冥灵剑 · 万剑连珠 (5+ rapid homing emerald flying swords!)
+        const count = 5 + extraSwords + (f.awakenTimer > 0 ? 2 : 0);
+        for (let sIdx = 0; sIdx < count; sIdx++) {
+          const spread = (sIdx - (count - 1) * 0.5) * 90;
+          const spd = 820;
+          let initVx = f.facing * spd;
+          let initVz = 0;
+          let initVy = spread;
+          if (target) {
+            const dx = target.x - (f.x + f.facing * 44);
+            const dz = target.z - f.z;
+            const dy = target.y + 44 - (f.y + 46);
+            const dist = Math.max(1, Math.hypot(dx, dz, dy));
+            initVx = (dx / dist) * spd;
+            initVz = (dz / dist) * spd * 0.7;
+            initVy = (dy / dist) * spd + spread * 0.6;
+          }
+          this.projectiles.push({
+            id: nextId('pr'),
+            kind: 'wind_slash',
+            ownerUid: f.uid,
+            ownerTeam: f.team,
+            x: f.x + f.facing * 46,
+            z: f.z,
+            y: f.y + 46 + (sIdx % 2 === 0 ? 10 : -10),
+            vx: initVx,
+            vz: initVz,
+            vy: initVy,
+            radius: 38,
+            damage: Math.round(36 * baseDmgScale),
+            knockbackX: 280,
+            knockbackY: 220,
+            hitOtg: true,
+            color: '#10B981',
+            accent: '#A7F3D0',
+            life: 1.6,
+            maxLife: 1.6,
+            pierce: true,
+            homing: true,
+            structureDmgMult: 1.35,
+            hitUids: [],
+          });
+        }
+        this.consumeWeaponDurability(f, 2);
+      } else if (wType === 'bat') {
+        // 降魔金刚杵 · 雷霆震岳波 (Piercing golden thunder lance + twin crackling thunder orbs!)
+        const beamSpd = 1080;
+        let bvx = f.facing * beamSpd;
+        let bvz = 0;
+        let bvy = 0;
         if (target) {
-          const dx = target.x - (f.x + f.facing * 42);
+          const dx = target.x - f.x;
           const dz = target.z - f.z;
-          const dy = target.y + 44 - (f.y + 46);
+          const dy = target.y + 44 - (f.y + 48);
           const dist = Math.max(1, Math.hypot(dx, dz, dy));
-          initVx = (dx / dist) * speed;
-          initVz = (dz / dist) * speed * 0.7;
-          initVy = (dy / dist) * speed + spreadOffset * 0.55;
+          bvx = (dx / dist) * beamSpd;
+          bvz = (dz / dist) * beamSpd * 0.55;
+          bvy = (dy / dist) * beamSpd;
         }
         this.projectiles.push({
           id: nextId('pr'),
-          kind,
+          kind: 'celestial_beam',
           ownerUid: f.uid,
           ownerTeam: f.team,
-          x: f.x + f.facing * 46,
+          x: f.x + f.facing * 52,
           z: f.z,
-          y: f.y + 46,
-          vx: initVx,
-          vz: initVz,
-          vy: initVy,
-          radius: kind === 'wind_slash' ? 46 : 32,
-          damage: Math.round(48 * profile.attackPower * swordMightMult * skyMult * atkBuffMultProj),
-          knockbackX: 300,
-          knockbackY: 230,
+          y: f.y + 48,
+          vx: bvx,
+          vz: bvz,
+          vy: bvy,
+          radius: 48,
+          damage: Math.round(78 * baseDmgScale),
+          knockbackX: 460,
+          knockbackY: 340,
           hitOtg: true,
-          color: profile.palette.primary,
-          accent: profile.palette.accent,
-          life: 1.65,
-          maxLife: 1.65,
-          pierce: kind === 'wind_slash',
-          homing: true,
+          color: '#F59E0B',
+          accent: '#FEF9C3',
+          life: 1.35,
+          maxLife: 1.35,
+          pierce: true,
+          homing: false,
+          structureDmgMult: 2.35,
           hitUids: [],
         });
+        for (const off of [-115, 115]) {
+          this.projectiles.push({
+            id: nextId('pr'),
+            kind: 'thunder_orb',
+            ownerUid: f.uid,
+            ownerTeam: f.team,
+            x: f.x + f.facing * 44,
+            z: f.z,
+            y: f.y + 48,
+            vx: bvx * 0.72,
+            vz: bvz * 0.72,
+            vy: bvy * 0.72 + off,
+            radius: 34,
+            damage: Math.round(42 * baseDmgScale),
+            knockbackX: 340,
+            knockbackY: 260,
+            hitOtg: true,
+            color: '#FACC15',
+            accent: '#FFFFFF',
+            life: 1.5,
+            maxLife: 1.5,
+            pierce: false,
+            homing: true,
+            structureDmgMult: 1.85,
+            hitUids: [],
+          });
+        }
+        this.consumeWeaponDurability(f, 2);
+      } else if (wType === 'boomerang') {
+        // 八卦乾坤圈 · 双环破空阵 (Twin giant spinning returning chakrams!)
+        const count = 2 + Math.min(2, extraSwords);
+        for (let sIdx = 0; sIdx < count; sIdx++) {
+          const spread = (sIdx - (count - 1) * 0.5) * 145;
+          const spd = 820;
+          let vx = f.facing * spd;
+          let vz = 0;
+          let vy = spread;
+          if (target) {
+            const dx = target.x - f.x;
+            const dz = target.z - f.z;
+            const dy = target.y + 44 - (f.y + 48);
+            const dist = Math.max(1, Math.hypot(dx, dz, dy));
+            vx = (dx / dist) * spd;
+            vz = (dz / dist) * spd * 0.7;
+            vy = (dy / dist) * spd + spread * 0.6;
+          }
+          this.projectiles.push({
+            id: nextId('pr'),
+            kind: 'chakram',
+            ownerUid: f.uid,
+            ownerTeam: f.team,
+            x: f.x + f.facing * 46,
+            z: f.z,
+            y: f.y + 48,
+            vx,
+            vz,
+            vy,
+            radius: 46,
+            damage: Math.round(52 * baseDmgScale),
+            knockbackX: 340,
+            knockbackY: 250,
+            hitOtg: true,
+            color: '#06B6D4',
+            accent: '#FDE047',
+            life: 2.0,
+            maxLife: 2.0,
+            pierce: true,
+            homing: false,
+            returning: false,
+            returnTimer: 0.52,
+            structureDmgMult: 1.75,
+            hitUids: [],
+          });
+        }
+        this.consumeWeaponDurability(f, 2);
+      } else if (wType === 'crate') {
+        // 太古镇魔鼎 · 镇魔巨鼎压 (Colossal molten explosive cauldron meteor!)
+        const spd = 720;
+        let vx = f.facing * spd;
+        let vz = 0;
+        let vy = 190;
+        if (target) {
+          const dx = target.x - f.x;
+          const dz = target.z - f.z;
+          const dy = target.y + 44 - (f.y + 58);
+          const dist = Math.max(1, Math.hypot(dx, dz, dy));
+          vx = (dx / dist) * spd;
+          vz = (dz / dist) * spd * 0.65;
+          vy = (dy / dist) * spd + 160;
+        }
+        this.projectiles.push({
+          id: nextId('pr'),
+          kind: 'cauldron_bomb',
+          ownerUid: f.uid,
+          ownerTeam: f.team,
+          x: f.x + f.facing * 48,
+          z: f.z,
+          y: f.y + 58,
+          vx,
+          vz,
+          vy,
+          radius: 52,
+          damage: Math.round(88 * baseDmgScale),
+          knockbackX: 520,
+          knockbackY: 440,
+          hitOtg: true,
+          color: '#EA580C',
+          accent: '#FEF08A',
+          life: 1.9,
+          maxLife: 1.9,
+          pierce: false,
+          homing: false,
+          structureDmgMult: 3.4,
+          hitUids: [],
+        });
+        this.consumeWeaponDurability(f, 2);
+      } else {
+        const kind =
+          f.fighterId === 'blaze' || f.fighterId === 'titan'
+            ? 'fireball'
+            : f.fighterId === 'frost'
+              ? 'ice_shard'
+              : 'wind_slash';
+        const totalShots = Math.max(
+          isEnemyDanmaku ? 3 : 1,
+          (f.fighterId === 'frost' ? 2 : 1) + extraSwords + (f.awakenTimer > 0 ? 1 : 0)
+        );
+        const speed = kind === 'ice_shard' ? 740 : kind === 'wind_slash' ? 680 : 640;
+
+        for (let sIdx = 0; sIdx < totalShots; sIdx++) {
+          const spreadOffset = (sIdx - (totalShots - 1) * 0.5) * (isEnemyDanmaku ? 145 : 105);
+          let initVx = f.facing * speed;
+          let initVz = 0;
+          let initVy = spreadOffset;
+          if (target) {
+            const dx = target.x - (f.x + f.facing * 42);
+            const dz = target.z - f.z;
+            const dy = target.y + 44 - (f.y + 46);
+            const dist = Math.max(1, Math.hypot(dx, dz, dy));
+            initVx = (dx / dist) * speed;
+            initVz = (dz / dist) * speed * 0.7;
+            initVy = (dy / dist) * speed + spreadOffset * 0.55;
+          }
+          this.projectiles.push({
+            id: nextId('pr'),
+            kind,
+            ownerUid: f.uid,
+            ownerTeam: f.team,
+            x: f.x + f.facing * 46,
+            z: f.z,
+            y: f.y + 46,
+            vx: initVx,
+            vz: initVz,
+            vy: initVy,
+            radius: kind === 'wind_slash' ? 46 : 32,
+            damage: Math.round(48 * baseDmgScale),
+            knockbackX: 300,
+            knockbackY: 230,
+            hitOtg: true,
+            color: f.awakenTimer > 0 ? '#FDE047' : profile.palette.primary,
+            accent: f.awakenTimer > 0 ? '#FFFFFF' : profile.palette.accent,
+            life: 1.75,
+            maxLife: 1.75,
+            pierce: kind === 'wind_slash',
+            homing: !isEnemyDanmaku,
+            structureDmgMult: 1.3,
+            hitUids: [],
+          });
+        }
       }
+
+      // 神通 · 诛仙神光炮 (Every 2nd cast or every cast during 法相真身 fires a giant piercing laser lance!)
+      const beamLv = this.getUpgradeLevel(f, 'celestial_beam');
+      if ((beamLv >= 1 && f.spellCastCounter % 2 === 0) || f.awakenTimer > 0) {
+        const beamSpeed = 1140;
+        let bvx = f.facing * beamSpeed;
+        let bvz = 0;
+        let bvy = 0;
+        if (target) {
+          const dx = target.x - f.x;
+          const dz = target.z - f.z;
+          const dy = target.y + 44 - (f.y + 48);
+          const dist = Math.max(1, Math.hypot(dx, dz, dy));
+          bvx = (dx / dist) * beamSpeed;
+          bvz = (dz / dist) * beamSpeed * 0.55;
+          bvy = (dy / dist) * beamSpeed;
+        }
+        this.projectiles.push({
+          id: nextId('pr'),
+          kind: 'celestial_beam',
+          ownerUid: f.uid,
+          ownerTeam: f.team,
+          x: f.x + f.facing * 56,
+          z: f.z,
+          y: f.y + 48,
+          vx: bvx,
+          vz: bvz,
+          vy: bvy,
+          radius: 52,
+          damage: Math.round((84 + Math.max(1, beamLv) * 34) * swordMightMult * skyMult * atkBuffMultProj),
+          knockbackX: 460,
+          knockbackY: 340,
+          hitOtg: true,
+          color: '#F59E0B',
+          accent: '#FEF9C3',
+          life: 1.35,
+          maxLife: 1.35,
+          pierce: true,
+          homing: false,
+          structureDmgMult: 2.4,
+          hitUids: [],
+        });
+        this.addCameraShake(11);
+      }
+
+      // 神通 · 太虚剑影分身 (Astral Mirror Clone echoes homing golden spirit bolts!)
+      const cloneLv = this.getUpgradeLevel(f, 'astral_clone');
+      if (cloneLv >= 1) {
+        const cloneX = f.x - f.facing * 56;
+        const cloneY = f.y + 74;
+        for (let c = 0; c < cloneLv; c++) {
+          const spd = 760;
+          let cvx = f.facing * spd;
+          let cvz = 0;
+          let cvy = (c - (cloneLv - 1) * 0.5) * 90;
+          if (target) {
+            const dx = target.x - cloneX;
+            const dz = target.z - f.z;
+            const dy = target.y + 44 - cloneY;
+            const dist = Math.max(1, Math.hypot(dx, dz, dy));
+            cvx = (dx / dist) * spd;
+            cvz = (dz / dist) * spd * 0.7;
+            cvy = (dy / dist) * spd + (c - (cloneLv - 1) * 0.5) * 80;
+          }
+          this.projectiles.push({
+            id: nextId('pr'),
+            kind: 'ice_shard',
+            ownerUid: f.uid,
+            ownerTeam: f.team,
+            x: cloneX,
+            z: f.z,
+            y: cloneY,
+            vx: cvx,
+            vz: cvz,
+            vy: cvy,
+            radius: 28,
+            damage: Math.round(34 * swordMightMult * skyMult * atkBuffMultProj),
+            knockbackX: 220,
+            knockbackY: 180,
+            hitOtg: true,
+            color: '#22D3EE',
+            accent: '#FEF08A',
+            life: 1.5,
+            maxLife: 1.5,
+            pierce: false,
+            homing: true,
+            structureDmgMult: 1.0,
+            hitUids: [],
+          });
+        }
+        this.spawnSparkBurst(cloneX, f.z, cloneY, '#22D3EE', 10);
+      }
+
       this.spawnXianxiaSpellBurst(
         f.x + f.facing * 52,
         f.z,
         f.y + 46,
-        this.getElementForFighter(f.fighterId),
-        profile.palette.primary,
-        profile.palette.accent,
+        f.awakenTimer > 0 ? 'gold' : this.getElementForFighter(f.fighterId),
+        f.awakenTimer > 0 ? '#FDE047' : profile.palette.primary,
+        f.awakenTimer > 0 ? '#FFFFFF' : profile.palette.accent,
         24
       );
       this.addCameraShake(7);
@@ -1988,6 +2953,30 @@ export class CombatEngine {
     }
 
     if (f.state === 'SKILL_DOWN') {
+      // 神通 · 乾坤星漩 (Spawns a gravitational black hole pulling enemies & enemy projectiles before detonating!)
+      const bhLv = this.getUpgradeLevel(f, 'black_hole');
+      if (bhLv >= 1) {
+        const lockT = this.findAutoLockTarget(f);
+        const vx = lockT ? lockT.x : Math.max(ARENA_MIN_X + 60, Math.min(ARENA_MAX_X - 60, f.x + f.facing * 200));
+        const vz = lockT ? lockT.z : f.z;
+        const vy = lockT ? lockT.y + 56 : f.y + 60;
+        this.vortexes.push({
+          id: nextId('vx'),
+          ownerUid: f.uid,
+          ownerTeam: f.team,
+          x: vx,
+          z: vz,
+          y: vy,
+          radius: 230 + bhLv * 38,
+          damage: Math.round((110 + bhLv * 45) * swordMightMult * skyMult * atkBuffMultProj),
+          life: 1.6,
+          maxLife: 1.6,
+          color: '#A855F7',
+        });
+        this.spawnRingBurst(vx, vz, vy, '#A855F7', 135);
+        this.spawnCallout('乾坤星漩 · 聚灵引爆!', vx, vz - vy - 72, '#C084FC', 1.15);
+      }
+
       // Auto-Locked Sky Ultimates — lock directly onto living enemies (up to 3 targets)!
       const targets = this.fighters
         .filter((e) => e.team !== f.team && e.state !== 'KO')
@@ -1995,7 +2984,165 @@ export class CombatEngine {
           (a, b) =>
             Math.hypot(a.x - f.x, a.y - f.y) - Math.hypot(b.x - f.x, b.y - f.y)
         )
-        .slice(0, f.fighterId === 'titan' ? 3 : 2);
+        .slice(0, 3);
+
+      const wType = f.weapon?.type ?? null;
+      const ultDmgScale = profile.attackPower * swordMightMult * skyMult * atkBuffMultProj * (f.awakenTimer > 0 ? 1.3 : 1.0);
+
+      // Weapon-Transformed O Ultimates!
+      if (wType === 'broadsword') {
+        // 青冥灵剑 · 青冥剑雨阵 (6 sky-falling piercing emerald sword blades!)
+        const anchor = targets[0];
+        const centerX = anchor ? anchor.x : Math.max(ARENA_MIN_X + 80, Math.min(ARENA_MAX_X - 80, f.x + f.facing * 240));
+        const centerZ = anchor ? anchor.z : f.z;
+        const baseY = anchor ? anchor.y : f.y;
+        for (let k = 0; k < 6; k++) {
+          const sx = Math.max(ARENA_MIN_X + 40, Math.min(ARENA_MAX_X - 40, centerX + (k - 2.5) * 76));
+          this.projectiles.push({
+            id: nextId('pr'),
+            kind: 'wind_slash',
+            ownerUid: f.uid,
+            ownerTeam: f.team,
+            x: sx,
+            z: centerZ,
+            y: Math.min(WORLD_MAX_Y - 20, baseY + 420 + (k % 2) * 85),
+            vx: f.facing * 60,
+            vz: 0,
+            vy: -940,
+            radius: 44,
+            damage: Math.round(46 * ultDmgScale),
+            knockbackX: 240,
+            knockbackY: 280,
+            hitOtg: true,
+            color: '#10B981',
+            accent: '#A7F3D0',
+            life: 1.4,
+            maxLife: 1.4,
+            pierce: true,
+            homing: false,
+            structureDmgMult: 1.8,
+            hitUids: [],
+          });
+        }
+        this.spawnXianxiaSpellBurst(centerX, centerZ, baseY + 120, 'wind', '#10B981', '#A7F3D0', 32);
+        this.addCameraShake(13);
+        this.consumeWeaponDurability(f, 2);
+        return;
+      }
+
+      if (wType === 'bat') {
+        // 降魔金刚杵 · 五雷轰顶 (3 heavy sky thunder strikes + building shockwave!)
+        const dropPoints =
+          targets.length > 0
+            ? targets.map((t) => ({ x: t.x, z: t.z, y: t.y }))
+            : [
+                { x: Math.max(ARENA_MIN_X + 60, Math.min(ARENA_MAX_X - 60, f.x + f.facing * 180)), z: f.z, y: f.y },
+                { x: Math.max(ARENA_MIN_X + 60, Math.min(ARENA_MAX_X - 60, f.x + f.facing * 320)), z: f.z, y: f.y },
+              ];
+        for (const pt of dropPoints) {
+          this.summonSkyThunder(f, pt.x, pt.z, pt.y, Math.round(74 * ultDmgScale));
+        }
+        this.consumeWeaponDurability(f, 2);
+        return;
+      }
+
+      if (wType === 'boomerang') {
+        // 八卦乾坤圈 · 八卦封魔环 (Bagua sealing vortex + 2 orbiting returning chakrams!)
+        const anchor = targets[0];
+        const vx = anchor ? anchor.x : Math.max(ARENA_MIN_X + 80, Math.min(ARENA_MAX_X - 80, f.x + f.facing * 210));
+        const vz = anchor ? anchor.z : f.z;
+        const vy = anchor ? anchor.y + 52 : f.y + 56;
+        this.vortexes.push({
+          id: nextId('vx'),
+          ownerUid: f.uid,
+          ownerTeam: f.team,
+          x: vx,
+          z: vz,
+          y: vy,
+          radius: 245,
+          damage: Math.round(125 * ultDmgScale),
+          life: 1.45,
+          maxLife: 1.45,
+          color: '#06B6D4',
+        });
+        for (const dir of [-1, 1]) {
+          this.projectiles.push({
+            id: nextId('pr'),
+            kind: 'chakram',
+            ownerUid: f.uid,
+            ownerTeam: f.team,
+            x: f.x + f.facing * 40,
+            z: f.z,
+            y: f.y + 50,
+            vx: f.facing * 720,
+            vz: dir * 130,
+            vy: dir * 140,
+            radius: 44,
+            damage: Math.round(48 * ultDmgScale),
+            knockbackX: 300,
+            knockbackY: 260,
+            hitOtg: true,
+            color: '#06B6D4',
+            accent: '#FDE047',
+            life: 1.9,
+            maxLife: 1.9,
+            pierce: true,
+            homing: false,
+            returning: false,
+            returnTimer: 0.52,
+            structureDmgMult: 1.7,
+            hitUids: [],
+          });
+        }
+        this.spawnRingBurst(vx, vz, vy, '#06B6D4', 150);
+        this.addCameraShake(13);
+        this.consumeWeaponDurability(f, 2);
+        return;
+      }
+
+      if (wType === 'crate') {
+        // 太古镇魔鼎 · 三鼎镇天轰 (3 blazing meteor cauldrons crashing from the sky!)
+        const baseTargets = targets.length > 0 ? targets : [null];
+        for (let m = 0; m < 3; m++) {
+          const t = baseTargets[m % baseTargets.length];
+          const tx = t ? t.x + (m - 1) * 90 : Math.max(ARENA_MIN_X + 80, Math.min(ARENA_MAX_X - 80, f.x + f.facing * (180 + m * 120)));
+          const tz = t ? t.z : f.z;
+          const ty = t ? t.y : f.y;
+          const startX = tx - f.facing * 210;
+          const startY = Math.min(WORLD_MAX_Y - 25, ty + 480 + m * 70);
+          const dx = tx - startX;
+          const dy = ty + 20 - startY;
+          const dist = Math.max(1, Math.hypot(dx, dy));
+          this.projectiles.push({
+            id: nextId('pr'),
+            kind: 'meteor',
+            ownerUid: f.uid,
+            ownerTeam: f.team,
+            x: startX,
+            z: tz,
+            y: startY,
+            vx: (dx / dist) * 860,
+            vz: 0,
+            vy: (dy / dist) * 860,
+            radius: 48,
+            damage: Math.round(78 * ultDmgScale),
+            knockbackX: 440,
+            knockbackY: 420,
+            hitOtg: true,
+            color: '#EA580C',
+            accent: '#FEF08A',
+            life: 2.2,
+            maxLife: 2.2,
+            pierce: false,
+            homing: false,
+            structureDmgMult: 3.2,
+            hitUids: [],
+          });
+        }
+        this.addCameraShake(15);
+        this.consumeWeaponDurability(f, 2);
+        return;
+      }
 
       if (f.fighterId === 'frost') {
         const dropPoints =
@@ -2024,8 +3171,10 @@ export class CombatEngine {
             life: 0.48,
             maxLife: 0.48,
             pierce: true,
+            structureDmgMult: 1.6,
             hitUids: [],
           });
+          this.damageStructuresInRadius(pt.x, pt.z, pt.y + 30, 96, 62, 1.4);
           this.spawnXianxiaSpellBurst(pt.x, pt.z, pt.y + 30, 'ice', '#38BDF8', '#E0F2FE', 28);
         }
         this.addCameraShake(13);
@@ -2047,7 +3196,6 @@ export class CombatEngine {
           );
         }
       } else if (f.fighterId === 'blaze') {
-        // Auto-lock fire lotus explosion + thunder onto locked enemies!
         for (const t of targets) {
           this.summonSkyThunder(
             f,
@@ -2059,7 +3207,6 @@ export class CombatEngine {
           this.spawnXianxiaSpellBurst(t.x, t.z, t.y + 34, 'fire', '#EF4444', '#FDE047', 30);
         }
       } else if (f.fighterId === 'zephyr') {
-        // Launch 3 homing emerald flying sword crescents!
         for (let k = -1; k <= 1; k++) {
           this.projectiles.push({
             id: nextId('pr'),
@@ -2083,6 +3230,7 @@ export class CombatEngine {
             maxLife: 1.4,
             pierce: true,
             homing: true,
+            structureDmgMult: 1.4,
             hitUids: [],
           });
         }
@@ -2299,6 +3447,9 @@ export class CombatEngine {
       const absorbed = Math.max(12, Math.round(damage * (isPerfectParry ? 1.35 : 1.0)));
       target.absorbEnergy = Math.min(target.maxAbsorbEnergy, target.absorbEnergy + absorbed);
       target.mp = Math.min(target.maxMp, target.mp + (isPerfectParry ? 18 : 12));
+      if (target.awakenTimer <= 0) {
+        target.awakenGauge = Math.min(100, target.awakenGauge + (isPerfectParry ? 12 : 6));
+      }
       target.hitFlashTimer = 0.06;
       this.hitstopTimer = Math.max(this.hitstopTimer, isPerfectParry ? 0.065 : 0.035);
       this.spawnSparkBurst(hitX, target.z, hitY, '#FDE047', isPerfectParry ? 18 : 12);
@@ -2371,10 +3522,13 @@ export class CombatEngine {
     target.lastHitBy = attacker ? attacker.uid : null;
     target.squashX = 1.24;
     target.squashY = 0.78;
-    // Defender also gains a little comeback MP when taking hits (classic arcade fairness!)
+    // Defender also gains a little comeback MP & Awaken energy when taking hits
     target.mp = Math.min(target.maxMp, target.mp + (isHeavy ? 6 : 3.5));
+    if (target.awakenTimer <= 0) {
+      target.awakenGauge = Math.min(100, target.awakenGauge + (isHeavy ? 6 : 3));
+    }
 
-    // Combo & MP rewards for attacker
+    // Combo, MP & Awaken Gauge rewards for attacker
     if (attacker) {
       attacker.comboCount++;
       attacker.comboDamage += finalDmg;
@@ -2384,6 +3538,9 @@ export class CombatEngine {
       }
       attacker.maxComboAchieved = Math.max(attacker.maxComboAchieved, attacker.comboCount);
       attacker.mp = Math.min(attacker.maxMp, attacker.mp + (isHeavy ? 10 : 6));
+      if (attacker.awakenTimer <= 0) {
+        attacker.awakenGauge = Math.min(100, attacker.awakenGauge + (isHeavy ? 9 : 5));
+      }
 
       // Landing aerial hits sustains sky combat — restores hover energy + 1 air jump!
       const attFloor = this.getFloorHeightAt(attacker.x, attacker.z, attacker.y + 4);
@@ -2479,6 +3636,19 @@ export class CombatEngine {
       this.recordFx({ k: 'ko', x: hitX, z: target.z, y: hitY, txt: 'K.O.!' });
       if (target.team === 1) {
         this.stats.koCount++;
+        const p1Ref = this.fighters.find((ft) => ft.team === 0 && ft.state !== 'KO');
+        if (p1Ref) {
+          if (p1Ref.awakenTimer <= 0) {
+            p1Ref.awakenGauge = Math.min(100, p1Ref.awakenGauge + 16);
+          }
+          // 神通 · 九天星陨术: KO instantly calls down a blazing meteor onto the next living foe!
+          if (this.getUpgradeLevel(p1Ref, 'meteor_rain') >= 1) {
+            const nextFoe = this.fighters.find((ft) => ft.team === 1 && ft.state !== 'KO');
+            if (nextFoe) {
+              this.spawnSkyMeteor(p1Ref, nextFoe);
+            }
+          }
+        }
         // Survival Cultivation Reward: Killing any enemy immediately grants Breakthrough Upgrade Points!
         if (this.mode === 'SURVIVAL' && !this.isDemoMode) {
           const pts = target.isBoss ? 2 : 1;
@@ -2734,7 +3904,7 @@ export class CombatEngine {
     }
 
     // Solid 2.5D Structure Side-Wall Collision & Building Wall-Bounce (skip one-way sky clouds!)
-    const structures = STAGE_MAP[this.stageId].structures;
+    const structures = this.getActiveStructures();
     for (let i = 0; i < structures.length; i++) {
       const s = structures[i];
       if (s.isOneWay) continue;
@@ -2778,6 +3948,7 @@ export class CombatEngine {
             this.spawnSparkBurst(f.x, f.z, f.y + 44, '#F59E0B', 16);
             this.spawnCallout('建筑弹射!', f.x, f.z - f.y - 68, '#F59E0B', 1.25);
             this.recordFx({ k: 'bounce', x: f.x, z: f.z, y: f.y + 44, txt: '建筑弹射!' });
+            this.damageStructure(s, 75, f.x, f.z, f.y + 44, 1.3);
             if (!this.isDemoMode) soundEngine.playWallBounce();
           } else {
             f.vx = 0;
@@ -2825,24 +3996,33 @@ export class CombatEngine {
     f.isHovering = false;
     if (f.y > groundY || f.vy !== 0) {
       const skyMasteryLv = this.getUpgradeLevel(f, 'sky_mastery');
+      const isAwakened = f.awakenTimer > 0;
       const canHover =
         f.y > groundY + 12 &&
         f.state !== 'LAUNCHED' &&
         f.state !== 'KO' &&
         f.state !== 'HURT' &&
         f.state !== 'DIZZY' &&
-        f.airHoverEnergy > 0;
+        (isAwakened || f.airHoverEnergy > 0);
 
       const wantsHover =
         canHover &&
-        ((inp?.jump && f.vy <= 60) || f.state === 'DEFEND');
+        ((inp?.jump && (isAwakened || f.vy <= 60)) || f.state === 'DEFEND');
 
       if (wantsHover) {
-        // 御空悬停 (True Xianxia Sky Levitation while holding K or guarding in mid-air!)
+        // 御空悬停 (True Xianxia Sky Levitation — infinite flight & upward ascent during 法相真身!)
         f.isHovering = true;
-        f.airHoverEnergy = Math.max(0, f.airHoverEnergy - dt);
-        f.vy *= Math.pow(0.004, dt);
-        if (f.vy < -14) f.vy = -14;
+        if (isAwakened) {
+          if (inp?.jump) {
+            f.vy = Math.min(340, Math.max(85, f.vy + 1350 * dt));
+          } else {
+            f.vy *= Math.pow(0.004, dt);
+          }
+        } else {
+          f.airHoverEnergy = Math.max(0, f.airHoverEnergy - dt);
+          f.vy *= Math.pow(0.004, dt);
+          if (f.vy < -14) f.vy = -14;
+        }
         // Subtle spirit mist under feet while hovering
         if (this.frameCount % 5 === 0) {
           this.particles.push({
@@ -2853,7 +4033,7 @@ export class CombatEngine {
             vz: 0,
             vy: -30,
             size: 4 + Math.random() * 3,
-            color: '#A7F3D0',
+            color: isAwakened ? '#FDE047' : '#A7F3D0',
             alpha: 0.72,
             life: 0.25,
             maxLife: 0.25,
@@ -2985,6 +4165,7 @@ export class CombatEngine {
       pierce: true,
       hitUids: [],
     });
+    this.damageStructuresInRadius(x, z, y + 36, 102, damage, 1.55);
     this.spawnRingBurst(x, z, y + 18, '#FBBF24', 94);
     this.spawnXianxiaSpellBurst(x, z, y + 40, 'thunder', '#FBBF24', '#FEF08A', 24);
     this.hitstopTimer = Math.max(this.hitstopTimer, 0.045);
@@ -3180,6 +4361,54 @@ export class CombatEngine {
             }
           }
         }
+
+        // Seamless Touch Auto-Pickup: consumables heal instantly; weapons auto-equip when empty-handed!
+        for (const f of this.fighters) {
+          if (f.state === 'KO') continue;
+          if (
+            Math.abs(f.x - it.x) < 48 &&
+            Math.abs(f.z - it.z) < 36 &&
+            Math.abs(f.y + 28 - (it.y + 14)) < 54
+          ) {
+            if (spec.isConsumable) {
+              if (it.type === 'hp_potion') {
+                const heal = Math.round(f.maxHp * 0.35);
+                f.hp = Math.min(f.maxHp, f.hp + heal);
+                f.displayHp = Math.max(f.displayHp, f.hp);
+                this.spawnPlusBurst(f.x, f.z, f.y + 42, '#EF4444');
+                this.spawnCallout(`+${heal} 气血`, f.x, f.z - f.y - 88, '#4ADE80', 1.15);
+              } else {
+                const mpGain = Math.round(f.maxMp * 0.65);
+                f.mp = Math.min(f.maxMp, f.mp + mpGain);
+                this.spawnPlusBurst(f.x, f.z, f.y + 42, '#38BDF8');
+                this.spawnCallout(`+${mpGain} 灵力`, f.x, f.z - f.y - 88, '#38BDF8', 1.15);
+              }
+              this.recordFx({ k: 'drink', x: f.x, z: f.z, y: f.y + 42 });
+              if (!this.isDemoMode) soundEngine.playDrink();
+              this.items.splice(i, 1);
+              break;
+            } else if (!f.weapon) {
+              f.weapon = {
+                type: it.type,
+                durability: it.durability,
+                maxDurability: it.maxDurability,
+              };
+              this.spawnRingBurst(f.x, f.z, f.y + 38, spec.color, 66);
+              this.spawnCallout(
+                `装备 · ${spec.name}`,
+                f.x,
+                f.z - f.y - 94,
+                spec.accent,
+                1.08,
+                spec.jSkillName ? `技能变招: ${spec.jSkillName}` : undefined
+              );
+              this.recordFx({ k: 'pickup', x: f.x, z: f.z, y: f.y + 24 });
+              if (!this.isDemoMode) soundEngine.playPickup();
+              this.items.splice(i, 1);
+              break;
+            }
+          }
+        }
         continue;
       }
 
@@ -3338,13 +4567,451 @@ export class CombatEngine {
     }
   }
 
+  private detonateWaveClash(
+    mx: number,
+    mz: number,
+    my: number,
+    dmg: number,
+    colorA: string,
+    colorB: string
+  ): void {
+    this.clashCount++;
+    this.hitstopTimer = Math.max(this.hitstopTimer, 0.042);
+    this.addCameraShake(11);
+
+    // Lavish twin-element shockwave explosion at midpoint!
+    this.spawnRingBurst(mx, mz, my, '#FFFFFF', 140);
+    this.spawnRingBurst(mx, mz, my, colorA, 110);
+    this.spawnRingBurst(mx, mz, my, colorB, 85);
+    this.spawnXianxiaSpellBurst(mx, mz, my, 'gold', colorA, colorB, 28);
+    this.spawnCallout('灵波对轰 · 爆裂!', mx, mz - my - 46, '#FEF08A', 1.18);
+    this.recordFx({ k: 'clash', x: mx, z: mz, y: my, c: '#FDE047', txt: '灵波对轰!' });
+    this.damageStructuresInRadius(mx, mz, my, 175, dmg, 1.5);
+    if (!this.isDemoMode) soundEngine.playWallBounce();
+
+    // Award Awaken Gauge to P1 for thrilling aerial wave clashes!
+    const p1 = this.fighters.find((f) => f.team === 0 && f.state !== 'KO');
+    if (p1 && p1.awakenTimer <= 0) {
+      p1.awakenGauge = Math.min(100, p1.awakenGauge + 12);
+    }
+
+    // Explosive AoE splash damages nearby enemies caught in the blast!
+    const splashDmg = Math.max(24, Math.round(dmg * 0.55));
+    for (const target of this.fighters) {
+      if (target.state === 'KO' || target.invulnTimer > 0) continue;
+      if (target.team === 0 && this.mode === 'SURVIVAL') continue; // Protect P1 from own clash splash in Survival
+      const dist = Math.hypot(target.x - mx, (target.z - mz) * 1.35, target.y + 42 - my);
+      if (dist < 165) {
+        this.applyHit({
+          attacker: p1 ?? null,
+          target,
+          damage: splashDmg,
+          kbX: (target.x >= mx ? 1 : -1) * 340,
+          kbY: 280,
+          guardDmg: 26,
+          hitstop: 0.04,
+          isHeavy: true,
+          weaponType: null,
+          isOtgHit: target.state === 'KNOCKDOWN',
+        });
+      }
+    }
+  }
+
+  private resolveProjectileClashes(): void {
+    const dead = new Set<number>();
+    for (let i = 0; i < this.projectiles.length; i++) {
+      if (dead.has(i)) continue;
+      const a = this.projectiles[i];
+      if (a.kind === 'ice_pillar' || a.kind === 'thunder_bolt') continue;
+
+      for (let j = i + 1; j < this.projectiles.length; j++) {
+        if (dead.has(j)) continue;
+        const b = this.projectiles[j];
+        if (a.ownerTeam === b.ownerTeam) continue;
+        if (b.kind === 'ice_pillar' || b.kind === 'thunder_bolt') continue;
+
+        const dist = Math.hypot(a.x - b.x, (a.z - b.z) * 1.4, a.y - b.y);
+        if (dist < a.radius + b.radius + 18) {
+          const mx = (a.x + b.x) * 0.5;
+          const mz = (a.z + b.z) * 0.5;
+          const my = (a.y + b.y) * 0.5;
+          const aDominates =
+            (a.kind === 'celestial_beam' || a.reflected) &&
+            b.kind !== 'celestial_beam' &&
+            a.damage >= b.damage * 1.5;
+          const bDominates =
+            (b.kind === 'celestial_beam' || b.reflected) &&
+            a.kind !== 'celestial_beam' &&
+            b.damage >= a.damage * 1.5;
+
+          if (aDominates) {
+            dead.add(j);
+          } else if (bDominates) {
+            dead.add(i);
+          } else {
+            dead.add(i);
+            dead.add(j);
+          }
+
+          this.detonateWaveClash(mx, mz, my, Math.max(a.damage, b.damage), a.color, b.color);
+          if (dead.has(i)) break;
+        }
+      }
+    }
+
+    if (dead.size > 0) {
+      this.projectiles = this.projectiles.filter((_, idx) => !dead.has(idx));
+    }
+  }
+
+  private updateOrbitSwords(dt: number): void {
+    // Decay per-enemy orbit hit cooldowns
+    for (const [uid, rem] of this.orbitHitCooldowns.entries()) {
+      if (rem - dt <= 0) this.orbitHitCooldowns.delete(uid);
+      else this.orbitHitCooldowns.set(uid, rem - dt);
+    }
+
+    const p1 = this.fighters.find((f) => f.team === 0 && f.state !== 'KO');
+    if (!p1) return;
+    const lv = this.getUpgradeLevel(p1, 'orbit_swords');
+    if (lv <= 0) return;
+
+    const swordCount = lv * 2;
+    const orbitR = 78;
+    const swordDmg = Math.round((24 + lv * 10) * (1 + this.getUpgradeLevel(p1, 'sword_might') * 0.16));
+
+    for (let s = 0; s < swordCount; s++) {
+      const ang = p1.orbitAngle + (s * Math.PI * 2) / swordCount;
+      const sx = p1.x + Math.cos(ang) * orbitR;
+      const sy = p1.y + 48 + Math.sin(ang) * (orbitR * 0.56);
+      const sz = p1.z;
+
+      // 1. Intercept & Clash-Detonate incoming enemy airborne projectiles!
+      for (let pi = this.projectiles.length - 1; pi >= 0; pi--) {
+        const pr = this.projectiles[pi];
+        if (pr.ownerTeam === p1.team) continue;
+        if (pr.kind === 'ice_pillar' || pr.kind === 'thunder_bolt') continue;
+        const d = Math.hypot(pr.x - sx, (pr.z - sz) * 1.4, pr.y - sy);
+        if (d < pr.radius + 32) {
+          this.detonateWaveClash(pr.x, pr.z, pr.y, pr.damage, '#22D3EE', pr.color);
+          this.projectiles.splice(pi, 1);
+          break;
+        }
+      }
+
+      // 2. Auto-slice nearby enemies
+      for (const e of this.fighters) {
+        if (e.team === p1.team || e.state === 'KO' || e.invulnTimer > 0) continue;
+        if (this.orbitHitCooldowns.has(e.uid)) continue;
+        const d = Math.hypot(e.x - sx, (e.z - sz) * 1.35, e.y + 42 - sy);
+        if (d < 56) {
+          this.orbitHitCooldowns.set(e.uid, 0.36);
+          this.applyHit({
+            attacker: p1,
+            target: e,
+            damage: swordDmg,
+            kbX: (e.x >= p1.x ? 1 : -1) * 180,
+            kbY: 160,
+            guardDmg: 14,
+            hitstop: 0.02,
+            isHeavy: false,
+            weaponType: 'broadsword',
+            isOtgHit: e.state === 'KNOCKDOWN',
+          });
+          this.spawnSparkBurst(sx, sz, sy, '#22D3EE', 8);
+        }
+      }
+    }
+  }
+
+  private updateVortexes(dt: number): void {
+    for (let i = this.vortexes.length - 1; i >= 0; i--) {
+      const v = this.vortexes[i];
+      v.life -= dt;
+      const owner = this.fighters.find((f) => f.uid === v.ownerUid) ?? null;
+
+      // Pull enemies toward the black hole center!
+      for (const e of this.fighters) {
+        if (e.team === v.ownerTeam || e.state === 'KO') continue;
+        const dx = v.x - e.x;
+        const dz = v.z - e.z;
+        const dy = v.y - (e.y + 42);
+        const dist = Math.hypot(dx, dz * 1.4, dy);
+        if (dist < v.radius && dist > 18) {
+          const pull = (1 - dist / v.radius) * 420 * dt;
+          e.x = Math.max(ARENA_MIN_X, Math.min(ARENA_MAX_X, e.x + (dx / dist) * pull));
+          e.z = Math.max(ARENA_MIN_Z, Math.min(ARENA_MAX_Z, e.z + (dz / dist) * pull * 0.65));
+          e.y = Math.max(0, Math.min(WORLD_MAX_Y - 20, e.y + (dy / dist) * pull * 0.7));
+        }
+      }
+
+      // Swallow & absorb opposing projectiles into the singularity!
+      for (let pi = this.projectiles.length - 1; pi >= 0; pi--) {
+        const pr = this.projectiles[pi];
+        if (pr.ownerTeam === v.ownerTeam || pr.kind === 'ice_pillar' || pr.kind === 'thunder_bolt') {
+          continue;
+        }
+        const dx = v.x - pr.x;
+        const dz = v.z - pr.z;
+        const dy = v.y - pr.y;
+        const dist = Math.hypot(dx, dz * 1.4, dy);
+        if (dist < v.radius) {
+          if (dist < 42) {
+            this.spawnSparkBurst(pr.x, pr.z, pr.y, '#C084FC', 10);
+            this.projectiles.splice(pi, 1);
+            v.damage += 12;
+          } else {
+            pr.vx += (dx / dist) * 1400 * dt;
+            pr.vy += (dy / dist) * 1400 * dt;
+          }
+        }
+      }
+
+      if (v.life <= 0) {
+        // Supernova Vortex Implosion!
+        this.spawnRingBurst(v.x, v.z, v.y, '#A855F7', v.radius * 0.85);
+        this.spawnXianxiaSpellBurst(v.x, v.z, v.y, 'gold', '#A855F7', '#FDE047', 34);
+        this.hitstopTimer = Math.max(this.hitstopTimer, 0.065);
+        this.addCameraShake(14);
+        this.damageStructuresInRadius(v.x, v.z, v.y, v.radius * 0.9, v.damage, 1.4);
+        if (!this.isDemoMode) soundEngine.playGuardBreak();
+
+        for (const e of this.fighters) {
+          if (e.team === v.ownerTeam || e.state === 'KO' || e.invulnTimer > 0) continue;
+          const dist = Math.hypot(e.x - v.x, (e.z - v.z) * 1.35, e.y + 42 - v.y);
+          if (dist < v.radius * 0.95) {
+            this.applyHit({
+              attacker: owner,
+              target: e,
+              damage: v.damage,
+              kbX: (e.x >= v.x ? 1 : -1) * 420,
+              kbY: 480,
+              guardDmg: 75,
+              hitstop: 0.06,
+              isHeavy: true,
+              weaponType: null,
+              isOtgHit: e.state === 'KNOCKDOWN',
+            });
+          }
+        }
+        this.vortexes.splice(i, 1);
+      }
+    }
+  }
+
+  private updateSkyHazards(dt: number): void {
+    for (let i = this.skyHazards.length - 1; i >= 0; i--) {
+      const h = this.skyHazards[i];
+      h.timer -= dt;
+      if (h.timer <= 0) {
+        // Sky Tribulation Thunder Strike! Hits enemies AND carelessly standing players (telegraphed 1.35s!)
+        this.spawnXianxiaSpellBurst(h.x, h.z, h.y + 42, 'thunder', '#FACC15', '#FFFFFF', 28);
+        this.spawnRingBurst(h.x, h.z, h.y + 12, '#FACC15', h.radius * 1.15);
+        this.damageStructuresInRadius(h.x, h.z, h.y + 42, h.radius * 1.15, 96, 1.65);
+        this.addCameraShake(12);
+        if (!this.isDemoMode) soundEngine.playGuardBreak();
+
+        const p1 = this.fighters.find((f) => f.team === 0) ?? null;
+        for (const f of this.fighters) {
+          if (f.state === 'KO' || f.invulnTimer > 0) continue;
+          const dist = Math.hypot(f.x - h.x, (f.z - h.z) * 1.4);
+          if (dist < h.radius && Math.abs(f.y - h.y) < 150) {
+            this.applyHit({
+              attacker: f.team === 1 ? p1 : null,
+              target: f,
+              damage: f.team === 1 ? 82 : 42,
+              kbX: (f.x >= h.x ? 1 : -1) * 320,
+              kbY: 440,
+              guardDmg: 60,
+              hitstop: 0.05,
+              isHeavy: true,
+              weaponType: null,
+              isOtgHit: f.state === 'KNOCKDOWN',
+            });
+          }
+        }
+        this.skyHazards.splice(i, 1);
+      }
+    }
+  }
+
+  private spawnSkyMeteor(owner: FighterEntity, target: FighterEntity): void {
+    const lv = Math.max(1, this.getUpgradeLevel(owner, 'meteor_rain'));
+    const startX = target.x - owner.facing * 260;
+    const startY = Math.min(WORLD_MAX_Y - 30, target.y + 520);
+    const dx = target.x - startX;
+    const dz = target.z - target.z;
+    const dy = target.y + 24 - startY;
+    const dist = Math.max(1, Math.hypot(dx, dz, dy));
+    const spd = 880;
+
+    this.projectiles.push({
+      id: nextId('pr'),
+      kind: 'meteor',
+      ownerUid: owner.uid,
+      ownerTeam: owner.team,
+      x: startX,
+      z: target.z,
+      y: startY,
+      vx: (dx / dist) * spd,
+      vz: 0,
+      vy: (dy / dist) * spd,
+      radius: 42,
+      damage: Math.round((78 + lv * 30) * (1 + this.getUpgradeLevel(owner, 'sword_might') * 0.16)),
+      knockbackX: 380,
+      knockbackY: 420,
+      hitOtg: true,
+      color: '#F97316',
+      accent: '#FEF08A',
+      life: 2.2,
+      maxLife: 2.2,
+      pierce: false,
+      homing: false,
+      hitUids: [],
+    });
+  }
+
+  private updateWaveEventsAndMeteors(dt: number): void {
+    if (this.isDemoMode) return;
+    const p1 = this.fighters.find((f) => f.team === 0 && f.state !== 'KO');
+
+    // 1. 神通 · 九天星陨术 periodic celestial meteor shower onto enemies
+    if (p1) {
+      const meteorLv = this.getUpgradeLevel(p1, 'meteor_rain');
+      if (meteorLv >= 1) {
+        this.meteorTimer -= dt;
+        if (this.meteorTimer <= 0) {
+          this.meteorTimer = Math.max(1.8, 4.4 - meteorLv * 0.65);
+          const foe = this.findAutoLockTarget(p1);
+          if (foe) {
+            this.spawnSkyMeteor(p1, foe);
+          }
+        }
+      }
+    }
+
+    // 2. Dynamic Wave Events (天象奇遇)
+    if (!this.waveEvent) return;
+
+    if (this.waveEvent.type === 'tribulation_storm') {
+      this.hazardTimer -= dt;
+      if (this.hazardTimer <= 0) {
+        this.hazardTimer = 3.2;
+        const living = this.fighters.filter((f) => f.state !== 'KO');
+        const anchor = living[Math.floor(Math.random() * living.length)];
+        if (anchor && this.skyHazards.length < 3) {
+          const hx = Math.max(ARENA_MIN_X + 80, Math.min(ARENA_MAX_X - 80, anchor.x + (Math.random() - 0.5) * 180));
+          const hz = Math.max(ARENA_MIN_Z + 18, Math.min(ARENA_MAX_Z - 18, anchor.z + (Math.random() - 0.5) * 60));
+          const hy = this.getFloorHeightAt(hx, hz, anchor.y + 40);
+          this.skyHazards.push({
+            id: nextId('hz'),
+            x: hx,
+            z: hz,
+            y: hy,
+            radius: 92,
+            timer: 1.35,
+            maxTimer: 1.35,
+          });
+        }
+      }
+    } else if (this.waveEvent.type === 'sky_treasure') {
+      this.eventRainTimer -= dt;
+      if (this.eventRainTimer <= 0) {
+        this.eventRainTimer = 4.2;
+        if (this.buffDrops.length < 4) {
+          const rx = Math.max(ARENA_MIN_X + 120, Math.min(ARENA_MAX_X - 120, this.cameraX + 120 + Math.random() * (ARENA_WIDTH - 240)));
+          this.spawnRandomBuffDrop(rx, undefined, Math.min(WORLD_MAX_Y - 120, (p1?.y ?? 200) + 420));
+        }
+      }
+    }
+  }
+
+  private detonateCauldronBomb(p: Projectile, owner: FighterEntity | null): void {
+    const blastRadius = Math.max(128, p.radius * 3.1);
+    this.spawnXianxiaSpellBurst(p.x, p.z, p.y, 'fire', '#EA580C', '#FEF08A', 28);
+    this.spawnRingBurst(p.x, p.z, p.y, '#F97316', blastRadius);
+    this.addCameraShake(12);
+    this.damageStructuresInRadius(p.x, p.z, p.y, blastRadius * 1.05, p.damage, p.structureDmgMult ?? 2.6);
+    if (!this.isDemoMode) soundEngine.playWallBounce();
+
+    for (const target of this.fighters) {
+      if (target.team === p.ownerTeam || target.state === 'KO' || target.invulnTimer > 0) continue;
+      if (p.hitUids.includes(target.uid)) continue;
+      const d = Math.hypot(target.x - p.x, (target.z - p.z) * 1.35, target.y + 38 - p.y);
+      if (d < blastRadius) {
+        p.hitUids.push(target.uid);
+        this.applyHit({
+          attacker: owner,
+          target,
+          damage: Math.round(p.damage * (d < blastRadius * 0.55 ? 1.0 : 0.72)),
+          kbX: (target.x >= p.x ? 1 : -1) * p.knockbackX,
+          kbY: p.knockbackY,
+          guardDmg: 52,
+          hitstop: 0.052,
+          isHeavy: true,
+          weaponType: 'crate',
+          isOtgHit: target.state === 'KNOCKDOWN',
+        });
+      }
+    }
+  }
+
   private updateProjectiles(dt: number): void {
+    // Hard cap active projectiles so intense bullet curtains stay silky smooth
+    while (this.projectiles.length > MAX_PROJECTILES) {
+      const trimIdx = this.projectiles.findIndex(
+        (pr) => pr.kind !== 'ice_pillar' && pr.kind !== 'thunder_bolt' && pr.kind !== 'celestial_beam'
+      );
+      this.projectiles.splice(trimIdx >= 0 ? trimIdx : 0, 1);
+    }
+
+    const activeStructures = this.getActiveStructures();
+
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
       p.life -= dt;
+      const owner = this.fighters.find((f) => f.uid === p.ownerUid) ?? null;
+
+      // Returning Bagua Chakram steering (flies out, reverses back to caster, hits on both passes!)
+      if (p.kind === 'chakram') {
+        if (!p.returning) {
+          p.returnTimer = (p.returnTimer ?? 0.44) - dt;
+          if (p.returnTimer <= 0) {
+            p.returning = true;
+            p.hitUids = [];
+          }
+        } else if (owner && owner.state !== 'KO') {
+          const dx = owner.x - p.x;
+          const dz = owner.z - p.z;
+          const dy = owner.y + 46 - p.y;
+          const dist = Math.max(1, Math.hypot(dx, dz, dy));
+          if (dist < 46) {
+            this.projectiles.splice(i, 1);
+            continue;
+          }
+          const spd = 840;
+          p.vx += ((dx / dist) * spd - p.vx) * Math.min(1, dt * 10);
+          p.vz += ((dz / dist) * spd * 0.7 - p.vz) * Math.min(1, dt * 10);
+          p.vy += ((dy / dist) * spd - p.vy) * Math.min(1, dt * 10);
+        }
+      }
+
+      // Gravity arc for explosive molten cauldron cannonballs
+      if (p.kind === 'cauldron_bomb') {
+        p.vy -= GRAVITY * 0.52 * dt;
+      }
 
       // 3D Auto-Homing Steering (自动追踪飞剑/仙术 — curves in X, Z, and Sky Altitude Y!)
-      if (p.homing && p.kind !== 'ice_pillar' && p.kind !== 'thunder_bolt') {
+      if (
+        p.homing &&
+        p.kind !== 'ice_pillar' &&
+        p.kind !== 'thunder_bolt' &&
+        p.kind !== 'celestial_beam' &&
+        p.kind !== 'meteor' &&
+        p.kind !== 'chakram' &&
+        p.kind !== 'cauldron_bomb'
+      ) {
         let bestTarget: FighterEntity | null = null;
         let bestDist = Infinity;
         for (const cand of this.fighters) {
@@ -3375,15 +5042,17 @@ export class CombatEngine {
       if (p.kind !== 'ice_pillar') {
         const trailKind: Particle['kind'] = p.reflected
           ? 'rune'
-          : p.kind === 'fireball'
-            ? this.frameCount % 3 === 0
-              ? 'petal'
-              : 'flame'
-            : p.kind === 'ice_shard'
-              ? 'shard'
-              : p.kind === 'thunder_bolt'
-                ? 'bolt_arc'
-                : 'sword_mote';
+          : p.kind === 'celestial_beam' || p.kind === 'thunder_orb' || p.kind === 'thunder_bolt'
+            ? 'bolt_arc'
+            : p.kind === 'meteor' || p.kind === 'fireball' || p.kind === 'cauldron_bomb'
+              ? this.frameCount % 3 === 0
+                ? 'petal'
+                : 'flame'
+              : p.kind === 'ice_shard'
+                ? 'shard'
+                : p.kind === 'chakram'
+                  ? 'rune'
+                  : 'sword_mote';
         if (this.particles.length > 340) this.particles.shift();
         this.particles.push({
           x: p.x + (Math.random() - 0.5) * 14,
@@ -3392,20 +5061,97 @@ export class CombatEngine {
           vx: -p.vx * 0.14 + (Math.random() - 0.5) * 65,
           vz: (Math.random() - 0.5) * 28,
           vy: -p.vy * 0.1 + (Math.random() - 0.5) * 55 + 25,
-          size: p.reflected ? 8 + Math.random() * 6 : 6 + Math.random() * 6,
+          size: p.kind === 'celestial_beam' || p.kind === 'meteor' || p.kind === 'cauldron_bomb' ? 10 + Math.random() * 7 : p.reflected ? 8 + Math.random() * 6 : 6 + Math.random() * 6,
           color: p.reflected ? '#FEF08A' : this.frameCount % 2 === 0 ? p.color : p.accent,
           alpha: 0.92,
           life: 0.28 + Math.random() * 0.14,
           maxLife: 0.42,
-          gravity: p.kind === 'fireball' ? -80 : 40,
+          gravity: p.kind === 'fireball' || p.kind === 'meteor' || p.kind === 'cauldron_bomb' ? -80 : 40,
           kind: trailKind,
           rot: Math.random() * Math.PI * 2,
           vrot: (Math.random() - 0.5) * 10,
         });
       }
 
-      const owner = this.fighters.find((f) => f.uid === p.ownerUid) ?? null;
-      let remove = p.life <= 0 || p.x < ARENA_MIN_X - 80 || p.x > ARENA_MAX_X + 80;
+      let remove =
+        p.life <= 0 ||
+        p.x < ARENA_MIN_X - 100 ||
+        p.x > ARENA_MAX_X + 100 ||
+        p.y < -40 ||
+        p.y > WORLD_MAX_Y + 240;
+
+      // Cauldron Bomb floor impact detonation!
+      if (!remove && p.kind === 'cauldron_bomb') {
+        const flY = this.getFloorHeightAt(p.x, p.z, p.y + 12);
+        if (p.y <= flY + 14) {
+          p.y = flY + 14;
+          this.detonateCauldronBomb(p, owner);
+          remove = true;
+        }
+      }
+
+      // Meteor ground impact detonation!
+      if (!remove && p.kind === 'meteor') {
+        const flY = this.getFloorHeightAt(p.x, p.z, p.y + 12);
+        if (p.y <= flY + 14) {
+          this.spawnXianxiaSpellBurst(p.x, p.z, flY + 24, 'fire', '#F97316', '#FEF08A', 28);
+          this.spawnRingBurst(p.x, p.z, flY + 16, '#F59E0B', 130);
+          this.damageStructuresInRadius(p.x, p.z, flY + 24, 150, p.damage, p.structureDmgMult ?? 2.2);
+          this.addCameraShake(12);
+          if (!this.isDemoMode) soundEngine.playWallBounce();
+          for (const target of this.fighters) {
+            if (target.team === p.ownerTeam || target.state === 'KO' || target.invulnTimer > 0) continue;
+            const d = Math.hypot(target.x - p.x, (target.z - p.z) * 1.4, target.y - flY);
+            if (d < 135) {
+              this.applyHit({
+                attacker: owner,
+                target,
+                damage: p.damage,
+                kbX: (target.x >= p.x ? 1 : -1) * p.knockbackX,
+                kbY: p.knockbackY,
+                guardDmg: 48,
+                hitstop: 0.055,
+                isHeavy: true,
+                weaponType: null,
+                isOtgHit: target.state === 'KNOCKDOWN',
+              });
+            }
+          }
+          remove = true;
+        }
+      }
+
+      // Destructible Arena Structure Impact Check (projectiles chip & shatter buildings and sky cloud platforms!)
+      if (!remove && p.kind !== 'ice_pillar' && p.kind !== 'thunder_bolt') {
+        for (let si = 0; si < activeStructures.length; si++) {
+          const s = activeStructures[si];
+          const st = this.structureStates.get(s.id);
+          if (!st || st.destroyed) continue;
+          const hitKey = `st_${s.id}`;
+          if (p.hitUids.includes(hitKey)) continue;
+
+          const inX = p.x >= s.x - p.radius * 0.5 && p.x <= s.x + s.width + p.radius * 0.5;
+          const inZ = p.z >= s.zMin - 24 && p.z <= s.zMax + 24;
+          const inY = s.isOneWay
+            ? Math.abs(p.y - s.height) <= 28 + p.radius * 0.4
+            : p.y >= (s.baseHeight ?? 0) - 10 && p.y <= s.height + p.radius * 0.45;
+
+          if (inX && inZ && inY) {
+            p.hitUids.push(hitKey);
+            if (p.kind === 'cauldron_bomb') {
+              this.detonateCauldronBomb(p, owner);
+              remove = true;
+              break;
+            }
+            this.damageStructure(s, p.damage, p.x, p.z, p.y, p.structureDmgMult ?? 1.0);
+            if (!p.pierce && !s.isOneWay) {
+              this.spawnSparkBurst(p.x, p.z, p.y, p.color, 12);
+              remove = true;
+              break;
+            }
+          }
+        }
+      }
 
       if (!remove) {
         for (const target of this.fighters) {
@@ -3414,9 +5160,13 @@ export class CombatEngine {
           if (target.state === 'KNOCKDOWN' && (!p.hitOtg || !target.otgVulnerable)) continue;
 
           const hitZ =
-            p.kind === 'wind_slash' || p.kind === 'ice_pillar' || p.kind === 'thunder_bolt'
-              ? 56
-              : 42;
+            p.kind === 'wind_slash' ||
+            p.kind === 'ice_pillar' ||
+            p.kind === 'thunder_bolt' ||
+            p.kind === 'celestial_beam' ||
+            p.kind === 'chakram'
+              ? 62
+              : 44;
           const hitY = p.kind === 'thunder_bolt' ? 160 : p.radius + 48;
           if (
             Math.abs(target.x - p.x) < p.radius + 28 &&
@@ -3427,13 +5177,15 @@ export class CombatEngine {
             if (
               target.state === 'DEFEND' &&
               p.kind !== 'ice_pillar' &&
-              p.kind !== 'thunder_bolt'
+              p.kind !== 'thunder_bolt' &&
+              p.kind !== 'celestial_beam'
             ) {
               p.ownerUid = target.uid;
               p.ownerTeam = target.team;
               p.hitUids = [];
               p.homing = true;
               p.reflected = true;
+              p.returning = false;
               p.damage = Math.round(p.damage * 1.6);
               p.life = Math.max(p.life, 1.45);
               p.color = '#FDE047';
@@ -3441,6 +5193,9 @@ export class CombatEngine {
               p.vx = -p.vx * 1.25;
               p.vy = -p.vy * 0.5;
               target.mp = Math.min(target.maxMp, target.mp + 15);
+              if (target.awakenTimer <= 0) {
+                target.awakenGauge = Math.min(100, target.awakenGauge + 14);
+              }
               const gain = Math.round(p.damage * 0.45);
               target.absorbEnergy = Math.min(target.maxAbsorbEnergy, target.absorbEnergy + gain);
               this.hitstopTimer = Math.max(this.hitstopTimer, 0.055);
@@ -3453,6 +5208,12 @@ export class CombatEngine {
               break;
             }
 
+            if (p.kind === 'cauldron_bomb') {
+              this.detonateCauldronBomb(p, owner);
+              remove = true;
+              break;
+            }
+
             p.hitUids.push(target.uid);
             this.applyHit({
               attacker: owner,
@@ -3460,29 +5221,34 @@ export class CombatEngine {
               damage: p.damage,
               kbX: (p.vx !== 0 ? Math.sign(p.vx) : target.x >= p.x ? 1 : -1) * p.knockbackX,
               kbY: p.knockbackY,
-              guardDmg: 30,
-              hitstop: 0.048,
-              isHeavy: true,
+              guardDmg:
+                p.kind === 'celestial_beam'
+                  ? 55
+                  : p.kind === 'thunder_orb'
+                    ? 42
+                    : 26,
+              hitstop: p.kind === 'celestial_beam' ? 0.062 : 0.044,
+              isHeavy: p.kind === 'celestial_beam' || p.kind === 'thunder_orb' || p.kind === 'meteor' || p.damage >= 42,
               weaponType: null,
               isOtgHit: target.state === 'KNOCKDOWN',
             });
             if (!p.pierce) {
               const hitElem: SpellScreenEffect['element'] = p.reflected
                 ? 'gold'
-                : p.kind === 'fireball'
+                : p.kind === 'fireball' || p.kind === 'meteor'
                   ? 'fire'
                   : p.kind === 'ice_shard'
                     ? 'ice'
-                    : p.kind === 'thunder_bolt'
+                    : p.kind === 'thunder_bolt' || p.kind === 'thunder_orb'
                       ? 'thunder'
                       : 'wind';
-              this.spawnXianxiaSpellBurst(p.x, p.z, p.y, hitElem, p.color, p.accent, 22);
-              this.addCameraShake(9);
+              this.spawnXianxiaSpellBurst(p.x, p.z, p.y, hitElem, p.color, p.accent, 20);
+              this.addCameraShake(8);
               remove = true;
               break;
             } else {
-              this.spawnRingBurst(p.x, p.z, p.y, p.color, 64);
-              this.addCameraShake(8);
+              this.spawnRingBurst(p.x, p.z, p.y, p.color, 58);
+              this.addCameraShake(6);
             }
           }
         }
@@ -3492,6 +5258,9 @@ export class CombatEngine {
         this.projectiles.splice(i, 1);
       }
     }
+
+    // Resolve Mid-Air Opposing Wave Clash Cancellation & Explosions!
+    this.resolveProjectileClashes();
   }
 
   private checkMatchConditions(): void {
@@ -3930,6 +5699,9 @@ export class CombatEngine {
         c: p.color,
         ac: p.accent,
       })),
+      ds: Array.from(this.structureStates.values())
+        .filter((s) => s.destroyed)
+        .map((s) => s.id),
       fx,
     };
   }
@@ -3945,6 +5717,18 @@ export class CombatEngine {
     this.winnerText = pkt.wtx;
     if (pkt.sbr !== undefined) {
       this.stageBuffCooldown = pkt.sbr ? 0 : 1;
+    }
+    if (pkt.ds) {
+      const brokenSet = new Set(pkt.ds);
+      let count = 0;
+      for (const [id, st] of this.structureStates.entries()) {
+        st.destroyed = brokenSet.has(id);
+        if (st.destroyed) {
+          st.hp = 0;
+          count++;
+        }
+      }
+      this.structuresBroken = count;
     }
 
     const existingMap = new Map(this.fighters.map((f) => [f.uid, f]));
@@ -4143,6 +5927,28 @@ export class CombatEngine {
           freezeFlash: 0.12,
         };
         soundEngine.playGuardBreak();
+      } else if (fx.k === 'clash') {
+        this.clashCount++;
+        this.spawnRingBurst(fx.x, fx.z, fx.y, '#FFFFFF', 140);
+        this.spawnXianxiaSpellBurst(fx.x, fx.z, fx.y, 'gold', '#FDE047', '#38BDF8', 26);
+        this.spawnCallout(fx.txt ?? '灵波对轰!', fx.x, fx.z - fx.y - 46, '#FEF08A', 1.18);
+        this.addCameraShake(11);
+        soundEngine.playWallBounce();
+      } else if (fx.k === 'awaken') {
+        this.spawnRingBurst(fx.x, fx.z, fx.y, '#FDE047', 200);
+        this.spawnXianxiaSpellBurst(fx.x, fx.z, fx.y, 'gold', '#F59E0B', '#FFFFFF', 40);
+        this.addCameraShake(16);
+        soundEngine.playWaveClear();
+      } else if (fx.k === 'dash') {
+        this.spawnRingBurst(fx.x, fx.z, fx.y, '#FDE047', 66);
+        this.spawnSparkBurst(fx.x, fx.z, fx.y, fx.c ?? '#FEF08A', 12);
+        soundEngine.playWhoosh(1.55);
+      } else if (fx.k === 'shatter') {
+        this.spawnDebrisBurst(fx.x, fx.z, fx.y, fx.c ?? '#78716C', '#FDE047', 24);
+        this.spawnRingBurst(fx.x, fx.z, fx.y, '#F59E0B', 150);
+        this.spawnCallout(`${fx.txt ?? '建筑'} 崩塌!`, fx.x, fx.z - fx.y - 34, '#F59E0B', 1.25);
+        this.addCameraShake(14);
+        soundEngine.playWallBounce();
       }
     }
   }
@@ -4157,6 +5963,8 @@ export class CombatEngine {
 
   private getStatusTag(f: FighterEntity): string | null {
     if (f.state === 'KO') return '道消身陨';
+    if (f.awakenTimer > 0) return `法相真身 ${f.awakenTimer.toFixed(1)}s`;
+    if (f.state === 'DASH') return '缩地闪身';
     if (f.state === 'DIZZY') return '破防眩晕';
     if (f.state === 'UKEMI') return '凌波受身';
     if (f.absorbEnergy >= 15) return `吸能蓄势 ${Math.round(f.absorbEnergy)}`;
@@ -4174,6 +5982,8 @@ export class CombatEngine {
     const lockedEntity = f.lockedTargetUid
       ? this.fighters.find((e) => e.uid === f.lockedTargetUid && e.state !== 'KO') ?? null
       : null;
+    const orbitCount = this.getUpgradeLevel(f, 'orbit_swords') * 2;
+    const maxDashCd = f.awakenTimer > 0 ? 0.35 : 0.62;
     return {
       uid: f.uid,
       slot: f.slot,
@@ -4203,16 +6013,21 @@ export class CombatEngine {
       maxAirHoverSec: Number(f.maxAirHoverEnergy.toFixed(1)),
       absorbEnergy: Math.round(f.absorbEnergy),
       maxAbsorbEnergy: f.maxAbsorbEnergy,
+      awakenGauge: Math.round(f.awakenGauge),
+      awakenActive: f.awakenTimer > 0,
+      awakenRatio: Math.max(0, Math.min(1, f.awakenTimer / Math.max(0.1, f.maxAwakenDuration))),
+      orbitSwordCount: orbitCount,
       lockedTargetName: lockedEntity ? lockedEntity.name : null,
       altitude: Math.round(f.y),
       statusTag: this.getStatusTag(f),
+      dashReady: f.dashCooldown <= 0,
+      dashCooldownRatio: Math.max(0, Math.min(1, f.dashCooldown / maxDashCd)),
     };
   }
 
   public getHudSnapshot(): HudSnapshot {
     const p1 = this.fighters.find((f) => f.team === 0) ?? null;
     const livingEnemies = this.fighters.filter((f) => f.team === 1 && f.state !== 'KO');
-    // Pick boss or highest-threat living enemy, else first enemy for P2 HUD
     const p2 =
       livingEnemies.find((e) => e.isBoss) ??
       livingEnemies[0] ??
@@ -4242,7 +6057,7 @@ export class CombatEngine {
         cameraY: Math.round(this.cameraY),
         maxSkyY: WORLD_MAX_Y,
         stageBuffReady: this.stageBuffCooldown <= 0,
-        structures: STAGE_MAP[this.stageId].structures.map((s) => ({
+        structures: this.getActiveStructures().map((s) => ({
           x: s.x,
           width: s.width,
           y: s.height,
@@ -4272,6 +6087,9 @@ export class CombatEngine {
       upgradePoints: this.upgradePoints,
       upgradeLevels: { ...this.upgradeLevels },
       upgradeChoices: this.upgradeChoices ? [...this.upgradeChoices] : null,
+      waveEvent: this.waveEvent ? { ...this.waveEvent } : null,
+      clashCount: this.clashCount,
+      structuresBroken: this.structuresBroken,
     };
   }
 }

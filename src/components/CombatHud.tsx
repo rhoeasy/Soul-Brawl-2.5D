@@ -1,10 +1,17 @@
 import React from 'react';
-import { BookOpen, Pause, Shield, Sparkles, Volume2, VolumeX, Wifi } from 'lucide-react';
+import { BookOpen, Flame, Pause, Shield, Sparkles, Volume2, VolumeX, Wifi, Wind, Zap } from 'lucide-react';
 import { BUFF_SPECS, FIGHTER_ROSTER, STAGE_MAP, WEAPON_SPECS } from '../game/roster';
 import { HudFighterSnapshot, HudSnapshot } from '../game/types';
 import { ComboCounter } from './ComboCounter';
 
-export type QuickSkillAction = 'SKILL_FWD' | 'SKILL_UP' | 'SKILL_DOWN' | 'REBOUND';
+export type QuickSkillAction =
+  | 'PRIMARY'
+  | 'DASH'
+  | 'SKILL_FWD'
+  | 'SKILL_UP'
+  | 'SKILL_DOWN'
+  | 'REBOUND'
+  | 'AWAKEN';
 
 interface CombatHudProps {
   hud: HudSnapshot;
@@ -30,9 +37,16 @@ export const CombatHud: React.FC<CombatHudProps> = ({
   onCastSkill,
 }) => {
   const p1Profile = hud.p1 ? FIGHTER_ROSTER[hud.p1.fighterId] : null;
+  const p1Weapon = hud.p1?.weapon ?? null;
+  const p1WeaponSpec = p1Weapon ? WEAPON_SPECS[p1Weapon.type] : null;
   const p1Mp = hud.p1?.mp ?? 0;
   const p1Absorb = hud.p1?.absorbEnergy ?? 0;
   const reboundReady = p1Absorb >= 15;
+  const p1Awaken = hud.p1?.awakenGauge ?? 0;
+  const awakenActive = Boolean(hud.p1?.awakenActive);
+  const awakenReady = p1Awaken >= 100 && !awakenActive;
+  const dashReady = hud.p1?.dashReady ?? true;
+  const dashCdRatio = hud.p1?.dashCooldownRatio ?? 0;
 
   return (
     <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-4 md:p-6">
@@ -103,6 +117,22 @@ export const CombatHud: React.FC<CombatHudProps> = ({
             </button>
           </div>
 
+          {/* Dynamic Wave Event Indicator (Zero static pill, crisp flat border strip) */}
+          {hud.waveEvent && hud.mode === 'SURVIVAL' && (
+            <div
+              className="mt-1.5 bg-[#0C111B]/92 border px-2.5 py-0.5 text-center whitespace-nowrap"
+              style={{ borderColor: `${hud.waveEvent.color}66` }}
+              title={hud.waveEvent.description}
+            >
+              <span
+                className="text-[11px] font-extrabold tracking-wide"
+                style={{ color: hud.waveEvent.color }}
+              >
+                ★ 天象 · {hud.waveEvent.name}
+              </span>
+            </div>
+          )}
+
           {/* Instant Kill/Wave Breakthrough Upgrade Button (Mid-wave clickable or press E!) */}
           {hud.mode === 'SURVIVAL' && hud.upgradePoints > 0 && hud.phase === 'FIGHT' && (
             <button
@@ -158,64 +188,132 @@ export const CombatHud: React.FC<CombatHudProps> = ({
         <ComboCounter fighter={hud.p1} align="left" />
 
         <div className="flex flex-col items-center gap-1.5">
-          {/* Clickable 1-Key Xianxia Spell & Guard-Absorb-Rebound Bar (Effortless 1-tap casting!) */}
+          {/* Clickable Immortal Ranged, Flash-Step, Weapon-Transformed Spell & Guard Bar */}
           {p1Profile && hud.phase === 'FIGHT' && (
-            <div className="flex items-stretch gap-1.5 pointer-events-auto">
+            <div className="flex items-stretch gap-1 pointer-events-auto flex-wrap justify-center">
+              {/* Slot 0: J = Immortal Ranged Primary Attack (Transformed by held Weapon!) */}
+              <button
+                type="button"
+                onClick={() => onCastSkill('PRIMARY')}
+                className="flex flex-col justify-between px-2 py-1 min-w-[88px] sm:min-w-[104px] text-left border transition-colors cursor-pointer whitespace-nowrap bg-[#0E1522]/94 hover:bg-[#162033]"
+                style={{
+                  borderColor: p1WeaponSpec ? `${p1WeaponSpec.accent}99` : 'rgba(52, 211, 153, 0.45)',
+                }}
+                title="J 键御气远程主攻（0灵力消耗），拾取不同法宝会立刻改变 J / U / O 技能！"
+              >
+                <div className="flex items-center justify-between gap-1 text-[10px]">
+                  <span className="font-mono-num font-extrabold text-emerald-300 flex items-center gap-0.5">
+                    <Zap className="w-2.5 h-2.5 shrink-0" />
+                    J 仙攻
+                  </span>
+                  <span
+                    className="font-mono-num font-bold"
+                    style={{ color: p1WeaponSpec ? p1WeaponSpec.accent : '#94A3B8' }}
+                  >
+                    {p1Weapon ? `耐久${p1Weapon.durability}` : '0耗'}
+                  </span>
+                </div>
+                <div className="text-[11px] font-extrabold text-white mt-0.5 truncate max-w-[96px]">
+                  {p1WeaponSpec?.jSkillName ?? '御气灵弹'}
+                </div>
+              </button>
+
+              {/* Slot 1: Shift / Space = 1-Tap Invulnerable Flash-Step (闪身) */}
+              <button
+                type="button"
+                onClick={() => onCastSkill('DASH')}
+                className={`relative overflow-hidden flex flex-col justify-between px-2 py-1 min-w-[78px] sm:min-w-[88px] text-left border transition-colors cursor-pointer whitespace-nowrap ${
+                  dashReady
+                    ? 'bg-[#0E1522]/94 border-yellow-300/50 hover:border-yellow-200 hover:bg-[#162033]'
+                    : 'bg-[#0B0F17]/82 border-white/10 opacity-60'
+                }`}
+                title="Shift 或 Space 键发动无敌闪身，地面与空中皆可瞬间拉扯身位！"
+              >
+                <div
+                  className="absolute left-0 bottom-0 h-[2px] bg-yellow-300 transition-all"
+                  style={{ width: `${Math.round((1 - dashCdRatio) * 100)}%` }}
+                />
+                <div className="flex items-center justify-between gap-1 text-[10px]">
+                  <span className="font-mono-num font-extrabold text-yellow-300 flex items-center gap-0.5">
+                    <Wind className="w-2.5 h-2.5 shrink-0" />
+                    Shift
+                  </span>
+                  <span className="font-mono-num font-bold text-emerald-300">
+                    {dashReady ? '就绪' : '冷却'}
+                  </span>
+                </div>
+                <div className="text-[11px] font-extrabold text-white mt-0.5">无敌闪身</div>
+              </button>
+
               {(
                 [
                   {
                     action: 'SKILL_FWD' as const,
                     keyLabel: 'U / 1',
-                    tag: '追踪',
-                    skill: p1Profile.skills[0],
+                    tag: p1WeaponSpec?.uSkillName ? '法宝变招' : '追踪',
+                    name: p1WeaponSpec?.uSkillName ?? p1Profile.skills[0].name,
+                    mpCost: p1Profile.skills[0].mpCost,
+                    transformed: Boolean(p1WeaponSpec?.uSkillName),
                   },
                   {
                     action: 'SKILL_UP' as const,
                     keyLabel: 'I / Q',
                     tag: '缩地瞬移',
-                    skill: p1Profile.skills[1],
+                    name: p1Profile.skills[1].name,
+                    mpCost: p1Profile.skills[1].mpCost,
+                    transformed: false,
                   },
                   {
                     action: 'SKILL_DOWN' as const,
                     keyLabel: 'O / 3',
-                    tag: '锁敌大招',
-                    skill: p1Profile.skills[2],
+                    tag: p1WeaponSpec?.oSkillName ? '法宝大招' : '锁敌大招',
+                    name: p1WeaponSpec?.oSkillName ?? p1Profile.skills[2].name,
+                    mpCost: p1Profile.skills[2].mpCost,
+                    transformed: Boolean(p1WeaponSpec?.oSkillName),
                   },
                 ]
-              ).map(({ action, keyLabel, tag, skill }) => {
-                const ready = p1Mp >= skill.mpCost;
+              ).map(({ action, keyLabel, tag, name, mpCost, transformed }) => {
+                const ready = awakenActive || p1Mp >= mpCost;
                 return (
                   <button
                     key={action}
                     type="button"
                     onClick={() => onCastSkill(action)}
-                    className={`flex flex-col justify-between px-2.5 py-1 min-w-[96px] sm:min-w-[114px] text-left border transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`flex flex-col justify-between px-2 py-1 min-w-[88px] sm:min-w-[104px] text-left border transition-colors cursor-pointer whitespace-nowrap ${
                       ready
-                        ? 'bg-[#0E1522]/94 border-amber-400/45 hover:border-amber-300 hover:bg-[#162033]'
+                        ? transformed
+                          ? 'bg-[#171625]/95 border-amber-300/75 hover:border-amber-200 hover:bg-[#221F36]'
+                          : 'bg-[#0E1522]/94 border-amber-400/45 hover:border-amber-300 hover:bg-[#162033]'
                         : 'bg-[#0B0F17]/82 border-white/10 opacity-55'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                    <div className="flex items-center justify-between gap-1 text-[10px]">
                       <span className="font-mono-num font-extrabold text-amber-300">{keyLabel}</span>
-                      <span className="text-emerald-300 font-bold">{tag}</span>
+                      <span
+                        className={`font-bold ${
+                          transformed ? 'text-yellow-300' : 'text-emerald-300'
+                        }`}
+                      >
+                        {tag}
+                      </span>
                     </div>
-                    <div className="flex items-baseline justify-between gap-1.5 mt-0.5">
-                      <span className="text-xs font-extrabold text-white truncate max-w-[78px]">
-                        {skill.name}
+                    <div className="flex items-baseline justify-between gap-1 mt-0.5">
+                      <span className="text-[11px] font-extrabold text-white truncate max-w-[72px]">
+                        {name}
                       </span>
                       <span className="text-[10px] font-mono-num text-sky-300 shrink-0">
-                        {skill.mpCost}
+                        {awakenActive ? 0 : mpCost}
                       </span>
                     </div>
                   </button>
                 );
               })}
 
-              {/* 4th Slot: Guard Absorb & Rebound Trigger */}
+              {/* Guard Absorb & Rebound Trigger */}
               <button
                 type="button"
                 onClick={() => onCastSkill('REBOUND')}
-                className={`flex flex-col justify-between px-2.5 py-1 min-w-[98px] sm:min-w-[118px] text-left border transition-colors cursor-pointer whitespace-nowrap ${
+                className={`flex flex-col justify-between px-2 py-1 min-w-[84px] sm:min-w-[98px] text-left border transition-colors cursor-pointer whitespace-nowrap ${
                   reboundReady
                     ? 'bg-amber-500/95 border-amber-200 text-slate-950 animate-pulse'
                     : 'bg-[#0E1522]/92 border-sky-400/35 hover:border-sky-300 text-slate-200'
@@ -224,19 +322,61 @@ export const CombatHud: React.FC<CombatHudProps> = ({
               >
                 <div className="flex items-center justify-between gap-1 text-[10px]">
                   <span
-                    className={`font-mono-num font-extrabold flex items-center gap-1 ${
+                    className={`font-mono-num font-extrabold flex items-center gap-0.5 ${
                       reboundReady ? 'text-slate-950' : 'text-sky-300'
                     }`}
                   >
-                    <Shield className="w-3 h-3 shrink-0" />
+                    <Shield className="w-2.5 h-2.5 shrink-0" />
                     L 盾反
                   </span>
                   <span className={`font-mono-num font-bold ${reboundReady ? 'text-slate-950' : 'text-amber-300'}`}>
                     {p1Absorb > 0 ? `+${p1Absorb}` : '吸能'}
                   </span>
                 </div>
-                <div className="text-xs font-extrabold mt-0.5">
-                  {reboundReady ? '点击/松L反弹!' : '格挡吸收弹反'}
+                <div className="text-[11px] font-extrabold mt-0.5">
+                  {reboundReady ? '松L反弹!' : '格挡弹反'}
+                </div>
+              </button>
+
+              {/* Nine-Heavens Awaken Avatar Transformation (R / Click!) */}
+              <button
+                type="button"
+                onClick={() => onCastSkill('AWAKEN')}
+                className={`relative overflow-hidden flex flex-col justify-between px-2 py-1 min-w-[86px] sm:min-w-[100px] text-left border transition-colors cursor-pointer whitespace-nowrap ${
+                  awakenActive
+                    ? 'bg-gradient-to-r from-amber-500 to-yellow-400 border-yellow-100 text-slate-950'
+                    : awakenReady
+                      ? 'bg-amber-400 border-yellow-100 text-slate-950 animate-pulse'
+                      : 'bg-[#0E1522]/92 border-purple-400/35 hover:border-amber-300 text-slate-200'
+                }`}
+                title="灵波对轰或连击积满100%，按 R 化身九霄法相真身：无限御空飞行、仙术零消耗、齐发诛仙光炮！"
+              >
+                <div
+                  className="absolute left-0 bottom-0 h-[3px] transition-all"
+                  style={{
+                    width: `${awakenActive ? Math.round((hud.p1?.awakenRatio ?? 0) * 100) : p1Awaken}%`,
+                    backgroundColor: awakenActive ? '#FFFFFF' : '#FACC15',
+                  }}
+                />
+                <div className="flex items-center justify-between gap-1 text-[10px]">
+                  <span
+                    className={`font-mono-num font-extrabold flex items-center gap-0.5 ${
+                      awakenReady || awakenActive ? 'text-slate-950' : 'text-amber-300'
+                    }`}
+                  >
+                    <Flame className="w-2.5 h-2.5 shrink-0" />
+                    R 法相
+                  </span>
+                  <span
+                    className={`font-mono-num font-bold ${
+                      awakenReady || awakenActive ? 'text-slate-950' : 'text-purple-300'
+                    }`}
+                  >
+                    {awakenActive ? '降临中' : `${p1Awaken}%`}
+                  </span>
+                </div>
+                <div className="text-[11px] font-extrabold mt-0.5">
+                  {awakenActive ? '无限御空' : awakenReady ? '按R变身!' : '九霄法相'}
                 </div>
               </button>
             </div>
@@ -247,7 +387,7 @@ export const CombatHud: React.FC<CombatHudProps> = ({
 
           {/* Quiet 1-line bottom control reminder */}
           <div className="hidden lg:block text-[11px] font-mono-num text-slate-300/85 bg-[#0C1017]/84 px-3 py-0.5 border border-white/10">
-            K 连按多段轻功 / 空中长按K御空悬停 · U/1追踪仙术 · I/Q缩地瞬移 · O/3锁敌大招 · L格挡吸收弹反(松L/按J反弹)
+            J 远程仙攻(捡法宝变招 · 轰碎建筑掉秘宝!) · Shift/Space 闪身 · L 格挡盾反 · K 连跳御空 · U/I/O 仙术 · R 法相
           </div>
         </div>
 
@@ -279,7 +419,13 @@ const CampusMinimap: React.FC<{ hud: HudSnapshot }> = ({ hud }) => {
       <div className="flex items-center justify-between text-[10px] leading-none mb-1 gap-2">
         <span className="font-bold text-amber-300/95 tracking-wide truncate">{stageName}</span>
         <div className="flex items-center gap-2 shrink-0">
-          {stageBuffReady && <span className="font-bold text-yellow-300">★ 2F仙缘就绪</span>}
+          {hud.clashCount > 0 && (
+            <span className="font-mono-num font-bold text-amber-300">对轰 {hud.clashCount}</span>
+          )}
+          {hud.structuresBroken > 0 && (
+            <span className="font-mono-num font-bold text-orange-300">破拆 {hud.structuresBroken}</span>
+          )}
+          {stageBuffReady && <span className="font-bold text-yellow-300">★ 仙缘就绪</span>}
           <span className="font-mono-num text-emerald-300/90">
             空高 {Math.round((hud.p1?.altitude ?? 0) / 4)}丈
           </span>
@@ -289,8 +435,8 @@ const CampusMinimap: React.FC<{ hud: HudSnapshot }> = ({ hud }) => {
         </div>
       </div>
 
-      {/* 2D Horizontal + Vertical Nine-Heavens Sky Radar */}
-      <div className="relative w-full h-9 bg-gradient-to-t from-[#192232] via-[#121A2B] to-[#080D1A] border border-white/10 overflow-hidden">
+      {/* 2D Horizontal + Vertical Nine-Heavens 4200x1650 Sky Radar */}
+      <div className="relative w-full h-11 bg-gradient-to-t from-[#192232] via-[#121A2B] to-[#080D1A] border border-white/10 overflow-hidden">
         {/* Subtle cloud horizon divider line */}
         <div
           className="absolute left-0 right-0 border-t border-dashed border-sky-300/15"

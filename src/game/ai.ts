@@ -312,17 +312,22 @@ export class CombatAiBrain {
     const absDx = Math.abs(dx);
     const absDz = Math.abs(dz);
 
-    // 2. React to incoming hostile projectiles
+    // 2. React to incoming hostile projectiles (Guard / Flash-Step / Evade!)
     for (const p of projectiles) {
       if (p.ownerTeam === self.team) continue;
       const pdx = p.x - self.x;
       const pdz = Math.abs(p.z - self.z);
       const headingToward = (pdx > 0 && p.vx < 0) || (pdx < 0 && p.vx > 0);
-      if (headingToward && Math.abs(pdx) < 175 && pdz < 46 && Math.abs(p.y - self.y - 35) < 60) {
+      if (headingToward && Math.abs(pdx) < 190 && pdz < 48 && Math.abs(p.y - self.y - 35) < 62) {
         if (Math.random() < difficulty * 0.68) {
-          if (Math.random() < 0.55) {
+          const r = Math.random();
+          if (r < 0.42) {
             inp.defend = true;
             mem.blockTimer = 0.28;
+          } else if (r < 0.74 && self.dashCooldown <= 0) {
+            inp.up = p.z > self.z;
+            inp.down = p.z <= self.z;
+            inp.dashPressed = true;
           } else {
             inp.up = p.z > self.z;
             inp.down = p.z <= self.z;
@@ -409,13 +414,7 @@ export class CombatAiBrain {
     }
 
     if (desiredItem && bestItemScore > 35) {
-      const idx = Math.abs(desiredItem.x - self.x);
-      const idz = Math.abs(desiredItem.z - self.z);
-      const idy = Math.abs(desiredItem.y - self.y);
-      if (idx < 46 && idz < 30 && idy < 32) {
-        inp.attackPressed = true;
-        return inp;
-      }
+      // Touch auto-pickup handles consumables and weapons seamlessly as AI runs over them!
       this.steerToward(
         self,
         desiredItem.x,
@@ -427,22 +426,6 @@ export class CombatAiBrain {
         true
       );
       return inp;
-    }
-
-    // 6. If holding a heavy crate or boomerang, look for a good throw line!
-    if (self.weapon && (self.weapon.type === 'crate' || self.weapon.type === 'boomerang')) {
-      if (absDz < 36 && Math.abs(dy) < 65 && absDx > 110 && absDx < 430) {
-        if (dx > 0 && self.facing < 0) {
-          inp.right = true;
-          return inp;
-        }
-        if (dx < 0 && self.facing > 0) {
-          inp.left = true;
-          return inp;
-        }
-        inp.skillFwdPressed = true;
-        return inp;
-      }
     }
 
     // 7. Respect Wake-Up / Protection Invulnerability (no unfair camping over downed players!)
@@ -484,24 +467,25 @@ export class CombatAiBrain {
       }
     }
 
-    // 8b. Mid-Air Sky Duel Logic (Aerial slashes, spells & Qinggong altitude match!)
+    // 8b. Mid-Air Sky Duel Logic (Ranged spirit shots, Flash-Step & Qinggong altitude match!)
     if (self.state === 'JUMP') {
-      if (dx > 12) inp.right = true;
-      else if (dx < -12) inp.left = true;
+      if (absDx > 240) {
+        if (dx > 12) inp.right = true;
+        else if (dx < -12) inp.left = true;
+      } else if (absDx < 120) {
+        if (dx > 0) inp.left = true;
+        else inp.right = true;
+      }
       if (dz > 14) inp.down = true;
       else if (dz < -14) inp.up = true;
 
-      if (absDx < 118 && absDz < 48 && Math.abs(dy) < 78) {
-        if (self.mp >= 26 && Math.random() < 0.05 + difficulty * 0.08) {
+      if (absDx < 580 && absDz < 64 && Math.abs(dy) < 160) {
+        if (self.mp >= 26 && Math.random() < 0.032 + difficulty * 0.05) {
           inp.skillFwdPressed = true;
-        } else if (Math.random() < 0.14 + difficulty * 0.16) {
-          inp.attackPressed = true;
+          return inp;
         }
-        return inp;
-      }
-      if (absDx > 140 && absDx < 420 && absDz < 44 && Math.abs(dy) < 75 && self.mp >= 24) {
-        if (Math.random() < 0.025 + difficulty * 0.04) {
-          inp.skillFwdPressed = true;
+        if (self.primaryShotCooldown <= 0 && Math.random() < 0.09 + difficulty * 0.14) {
+          inp.attackPressed = true;
           return inp;
         }
       }
@@ -512,60 +496,53 @@ export class CombatAiBrain {
       return inp;
     }
 
-    const reach = self.weapon ? 92 + WEAPON_SPECS[self.weapon.type].reachBonus * 0.65 : 88;
-
-    // 9. Mid-range special skills (only when on roughly same elevation!)
-    if (absDz < 36 && Math.abs(dy) < 68 && absDx > 185 && absDx < 460) {
-      if (self.mp >= 28 && Math.random() < 0.015 + difficulty * 0.03) {
+    // 9. Mid/Long-Range Immortal Pseudo-Shooter Combat (J rapid ranged bolts + U/I/O spells!)
+    if (absDz < 54 && Math.abs(dy) < 165 && absDx > 75 && absDx < 640) {
+      if (self.mp >= 28 && Math.random() < 0.018 + difficulty * 0.032) {
         if (dx > 0) inp.right = true;
         else inp.left = true;
-        inp.skillFwdPressed = true;
+        const r = Math.random();
+        if (r < 0.58) inp.skillFwdPressed = true;
+        else if (r < 0.8) inp.skillDownPressed = true;
+        else inp.skillUpPressed = true;
+        return inp;
+      }
+      if (self.primaryShotCooldown <= 0 && Math.random() < 0.07 + difficulty * 0.12) {
+        if (dx > 10 && self.facing < 0) inp.right = true;
+        else if (dx < -10 && self.facing > 0) inp.left = true;
+        inp.attackPressed = true;
         return inp;
       }
     }
 
-    // 10. Close-range combat & combo execution (requires matching elevation too!)
-    if (absDx <= reach && absDz < 36 && Math.abs(dy) < 68 && mem.retreatTimer <= 0) {
-      if (dx > 8 && self.facing < 0) inp.right = true;
-      else if (dx < -8 && self.facing > 0) inp.left = true;
-
-      const strikeChance = 0.08 + difficulty * 0.14;
-      if (Math.random() < strikeChance) {
-        if (self.comboStep >= 2 && self.mp >= 26 && Math.random() < difficulty * 0.45) {
-          if (Math.random() < 0.55) inp.skillUpPressed = true;
-          else inp.skillDownPressed = true;
-        } else {
-          inp.attackPressed = true;
-        }
+    // 10. Close-range spacing: Flash-Step reposition or fire rapid ranged blast!
+    if (absDx <= 130 && absDz < 44 && Math.abs(dy) < 88 && mem.retreatTimer <= 0) {
+      if (self.dashCooldown <= 0 && Math.random() < 0.04 + difficulty * 0.06) {
+        if (dx > 0) inp.left = true;
+        else inp.right = true;
+        inp.dashPressed = true;
         return inp;
       }
-
-      if (Math.random() < 0.022 * difficulty && mem.jumpCooldown <= 0) {
+      if (self.primaryShotCooldown <= 0 && Math.random() < 0.1 + difficulty * 0.12) {
+        inp.attackPressed = true;
+        return inp;
+      }
+      if (Math.random() < 0.03 * difficulty && mem.jumpCooldown <= 0) {
         inp.jumpPressed = true;
         mem.jumpCooldown = 0.45;
       }
       return inp;
     }
 
-    // 11. Scene-Aware Navigation & Climbing Toward Target!
+    // 11. Scene-Aware Navigation & Climbing Toward Ideal Ranged Distance!
     if (mem.retreatTimer > 0) {
-      const retreatX = self.x + (dx > 0 ? -120 : 120);
+      const retreatX = self.x + (dx > 0 ? -180 : 180);
       this.steerToward(self, retreatX, self.z, self.y, structures, mem, inp, false);
     } else {
-      const offsetGoalX = target.x + (dx > 0 ? -reach * 0.6 : reach * 0.6);
-      const offsetGoalZ = target.z + (absDx > 140 ? mem.strafeDirZ * 18 : 0);
+      const desiredRange = self.weapon?.type === 'broadsword' ? 210 : 280;
+      const offsetGoalX = target.x + (dx > 0 ? -desiredRange : desiredRange);
+      const offsetGoalZ = target.z + (absDx > 160 ? mem.strafeDirZ * 22 : 0);
       this.steerToward(self, offsetGoalX, offsetGoalZ, target.y, structures, mem, inp, true);
-    }
-
-    // Jump attack if running toward opponent at same elevation
-    if (
-      self.state === 'RUN' &&
-      absDx < 155 &&
-      absDz < 36 &&
-      Math.abs(dy) < 55 &&
-      Math.random() < 0.06 + difficulty * 0.08
-    ) {
-      inp.attackPressed = true;
     }
 
     return inp;

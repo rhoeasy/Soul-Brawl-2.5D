@@ -10,6 +10,7 @@ export const BIT_DEFEND = 1 << 6;
 export const BIT_SKILL_FWD = 1 << 7;
 export const BIT_SKILL_UP = 1 << 8;
 export const BIT_SKILL_DOWN = 1 << 9;
+export const BIT_DASH = 1 << 10;
 
 export function createEmptyInput(): InputState {
   return {
@@ -20,12 +21,14 @@ export function createEmptyInput(): InputState {
     attack: false,
     jump: false,
     defend: false,
+    dash: false,
     skillFwd: false,
     skillUp: false,
     skillDown: false,
     attackPressed: false,
     jumpPressed: false,
     defendPressed: false,
+    dashPressed: false,
     skillFwdPressed: false,
     skillUpPressed: false,
     skillDownPressed: false,
@@ -42,6 +45,7 @@ export function packInputPacket(frame: number, inp: InputState): P2PInputPacket 
   if (inp.attack) b |= BIT_ATTACK;
   if (inp.jump) b |= BIT_JUMP;
   if (inp.defend) b |= BIT_DEFEND;
+  if (inp.dash) b |= BIT_DASH;
   if (inp.skillFwd) b |= BIT_SKILL_FWD;
   if (inp.skillUp) b |= BIT_SKILL_UP;
   if (inp.skillDown) b |= BIT_SKILL_DOWN;
@@ -50,6 +54,7 @@ export function packInputPacket(frame: number, inp: InputState): P2PInputPacket 
   if (inp.attackPressed) e |= BIT_ATTACK;
   if (inp.jumpPressed) e |= BIT_JUMP;
   if (inp.defendPressed) e |= BIT_DEFEND;
+  if (inp.dashPressed) e |= BIT_DASH;
   if (inp.skillFwdPressed) e |= BIT_SKILL_FWD;
   if (inp.skillUpPressed) e |= BIT_SKILL_UP;
   if (inp.skillDownPressed) e |= BIT_SKILL_DOWN;
@@ -68,12 +73,14 @@ export function unpackInputPacket(pkt: P2PInputPacket): InputState {
     attack: Boolean(b & BIT_ATTACK),
     jump: Boolean(b & BIT_JUMP),
     defend: Boolean(b & BIT_DEFEND),
+    dash: Boolean(b & BIT_DASH),
     skillFwd: Boolean(b & BIT_SKILL_FWD),
     skillUp: Boolean(b & BIT_SKILL_UP),
     skillDown: Boolean(b & BIT_SKILL_DOWN),
     attackPressed: Boolean(e & BIT_ATTACK),
     jumpPressed: Boolean(e & BIT_JUMP),
     defendPressed: Boolean(e & BIT_DEFEND),
+    dashPressed: Boolean(e & BIT_DASH),
     skillFwdPressed: Boolean(e & BIT_SKILL_FWD),
     skillUpPressed: Boolean(e & BIT_SKILL_UP),
     skillDownPressed: Boolean(e & BIT_SKILL_DOWN),
@@ -89,6 +96,7 @@ interface PlayerKeyBindings {
   attack: string[];
   jump: string[];
   defend: string[];
+  dash: string[];
   skillFwd: string[];
   skillUp: string[];
   skillDown: string[];
@@ -102,6 +110,7 @@ const P1_BINDINGS: PlayerKeyBindings = {
   attack: ['KeyJ'],
   jump: ['KeyK'],
   defend: ['KeyL'],
+  dash: ['ShiftLeft', 'Space'],
   skillFwd: ['KeyU', 'Digit1'],
   skillUp: ['KeyI', 'Digit2', 'KeyQ'],
   skillDown: ['KeyO', 'Digit3'],
@@ -115,17 +124,19 @@ const P2_BINDINGS: PlayerKeyBindings = {
   attack: ['Numpad1', 'Comma'],
   jump: ['Numpad2', 'Period'],
   defend: ['Numpad3', 'Slash'],
+  dash: ['ShiftRight', 'Numpad0'],
   skillFwd: ['Numpad4', 'Semicolon'],
   skillUp: ['Numpad5', 'Quote'],
   skillDown: ['Numpad6', 'BracketLeft'],
 };
 
-// When only 1 player is playing locally (Survival, VS AI, or P2P), also allow Arrow keys for P1
+// When only 1 player is playing locally (Survival, VS AI, or P2P), also allow Arrow keys & ShiftRight for P1
 const P1_SOLO_EXTRA: Partial<PlayerKeyBindings> = {
   left: ['ArrowLeft'],
   right: ['ArrowRight'],
   up: ['ArrowUp'],
   down: ['ArrowDown'],
+  dash: ['ShiftRight'],
 };
 
 export class InputManager {
@@ -253,6 +264,10 @@ export class InputManager {
         ? [...P1_BINDINGS.down, ...(P1_SOLO_EXTRA.down ?? [])]
         : P1_BINDINGS.down;
 
+      const dashCodes = this.allowSoloArrows
+        ? [...P1_BINDINGS.dash, ...(P1_SOLO_EXTRA.dash ?? [])]
+        : P1_BINDINGS.dash;
+
       const state: InputState = {
         left: this.anyHeld(leftCodes),
         right: this.anyHeld(rightCodes),
@@ -261,12 +276,14 @@ export class InputManager {
         attack: this.anyHeld(P1_BINDINGS.attack),
         jump: this.anyHeld(P1_BINDINGS.jump),
         defend: this.anyHeld(P1_BINDINGS.defend),
+        dash: this.anyHeld(dashCodes),
         skillFwd: this.anyHeld(P1_BINDINGS.skillFwd),
         skillUp: this.anyHeld(P1_BINDINGS.skillUp),
         skillDown: this.anyHeld(P1_BINDINGS.skillDown),
         attackPressed: this.anyEdge(P1_BINDINGS.attack),
         jumpPressed: this.anyEdge(P1_BINDINGS.jump),
         defendPressed: this.anyEdge(P1_BINDINGS.defend),
+        dashPressed: this.anyEdge(dashCodes),
         skillFwdPressed: this.anyEdge(P1_BINDINGS.skillFwd),
         skillUpPressed: this.anyEdge(P1_BINDINGS.skillUp),
         skillDownPressed: this.anyEdge(P1_BINDINGS.skillDown),
@@ -284,12 +301,14 @@ export class InputManager {
       attack: this.anyHeld(P2_BINDINGS.attack),
       jump: this.anyHeld(P2_BINDINGS.jump),
       defend: this.anyHeld(P2_BINDINGS.defend),
+      dash: this.anyHeld(P2_BINDINGS.dash),
       skillFwd: this.anyHeld(P2_BINDINGS.skillFwd),
       skillUp: this.anyHeld(P2_BINDINGS.skillUp),
       skillDown: this.anyHeld(P2_BINDINGS.skillDown),
       attackPressed: this.anyEdge(P2_BINDINGS.attack),
       jumpPressed: this.anyEdge(P2_BINDINGS.jump),
       defendPressed: this.anyEdge(P2_BINDINGS.defend),
+      dashPressed: this.anyEdge(P2_BINDINGS.dash),
       skillFwdPressed: this.anyEdge(P2_BINDINGS.skillFwd),
       skillUpPressed: this.anyEdge(P2_BINDINGS.skillUp),
       skillDownPressed: this.anyEdge(P2_BINDINGS.skillDown),

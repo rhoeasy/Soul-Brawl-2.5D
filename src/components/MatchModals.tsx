@@ -278,14 +278,15 @@ export const MoveListModal: React.FC<MoveListModalProps> = ({ onClose }) => {
                 <div className="bg-[#0D121B] border border-white/10 p-4">
                   <div className="text-xs font-bold text-amber-400 mb-2.5">P1 / 联机默认键位</div>
                   <ul className="space-y-2 text-xs text-slate-300 font-mono-num">
-                    <li>WASD (或方向键) ：2.5D 八向移步，双击左/右御风疾行</li>
+                    <li>WASD (或方向键) ：2.5D 八向移步，双击左/右御风疾行（6400 丈超宽战场）</li>
+                    <li>J 键 ：御气远程主攻（0灵力消耗，自动锁敌）；拾取不同法宝自动改变 J/U/O 招式！</li>
+                    <li>Shift / Space ：【无敌闪身】地面与空中瞬间疾掠闪避弹幕，可取消出招硬直！</li>
+                    <li>L 键 ：地面与空中 360°【乾坤护盾】格挡：弹反飞行灵波、100% 吸收伤害，松开 L 引爆反弹！</li>
                     <li>K 键 ：多段轻功踏云连跳（基础 6 段），空中长按 K 触发【御空悬停】！</li>
-                    <li>J 键 ：自动锁敌转向连斩 / 空中 3 段连斩 / 格挡中按 J 立刻释放吸能反弹</li>
-                    <li>L 键 ：地面与空中 360°【乾坤护盾】格挡：弹反飞行仙术、100% 吸收近战伤害，松开 L 释放高额反弹！</li>
-                    <li>U / 1 ：自动追踪仙术（全三维弧线锁敌飞剑/火球）</li>
-                    <li>I / 2 / Q ：【缩地成寸】无视距离与高度，瞬间闪现至锁敌身侧升龙斩击！</li>
-                    <li>O / 3 ：自动锁敌九霄大招（无需瞄准直接降临多目标）</li>
-                    <li>E 键 (车轮战) ：斩敌获得突破点后随时按 E 开启境界升级（同步提升轻功与滞空时长）</li>
+                    <li>U / 1 ：自动追踪仙术（装备法宝后化为万剑连珠 / 雷霆震岳 / 双环破空 / 巨鼎镇压）</li>
+                    <li>I / 2 / Q ：【缩地成寸】无视距离与高度，瞬间闪现至锁敌身侧！</li>
+                    <li>O / 3 ：自动锁敌九霄大招（装备法宝后化为青冥剑雨 / 五雷轰顶 / 八卦封魔 / 三鼎镇天）</li>
+                    <li>R 键 / E 键 ：R 化身【九霄法相真身】；车轮战中按 E 开启境界突破升级</li>
                   </ul>
                 </div>
 
@@ -293,7 +294,8 @@ export const MoveListModal: React.FC<MoveListModalProps> = ({ onClose }) => {
                   <div className="text-xs font-bold text-sky-400 mb-2.5">本地同机 2P 键位</div>
                   <ul className="space-y-2 text-xs text-slate-300 font-mono-num">
                     <li>方向键 ↑↓←→ ：移步（双击左右御风疾行）</li>
-                    <li>小键盘 1 或 , ：自动锁敌连斩 / 空中连斩 / 拾法宝</li>
+                    <li>小键盘 1 或 , ：御气远程主攻 / 法宝变招（按住下+J 可换手中法宝）</li>
+                    <li>小键盘 0 或 右Shift ：无敌闪身瞬步</li>
                     <li>小键盘 2 或 . ：多段轻功踏云 / 空中长按御空悬停</li>
                     <li>小键盘 3 或 / ：360° 乾坤护盾格挡吸收与反弹</li>
                     <li>小键盘 4 / 5 / 6 或 ; / &apos; / [ ：追踪仙术 / 缩地瞬移 / 锁敌大招</li>
@@ -302,18 +304,15 @@ export const MoveListModal: React.FC<MoveListModalProps> = ({ onClose }) => {
               </div>
 
               <div className="bg-[#0D121B] border border-white/10 p-4 space-y-2.5 text-xs text-slate-300 leading-relaxed">
-                <div className="font-bold text-amber-400 text-sm">轻功御空成长、一键仙术与乾坤吸收反弹</div>
+                <div className="font-bold text-amber-400 text-sm">法宝改写仙术、全场景可破坏与御空闪身</div>
                 <p>
-                  <strong className="text-white">轻功段数与滞空随境界成长：</strong>基础即拥有 <span className="font-mono-num text-emerald-300">6</span> 段空中轻功踏云（青冥为 <span className="font-mono-num text-emerald-300">7</span> 段）与 <span className="font-mono-num text-emerald-300">2.6s</span> 御空悬停；空中长按 <span className="font-mono-num text-emerald-300">K</span> 或空中格挡均可悬空作战，且每次境界突破都会永久延长御空滞空时间、提升轻功段数！
+                  <strong className="text-white">法宝改写全套招式：</strong>空手经过地面法宝会自动装备（按住 <span className="font-mono-num text-amber-300">S+J</span> 可主动更换），立刻改写你的 <span className="font-mono-num text-emerald-300">J 远程主攻</span>、<span className="font-mono-num text-amber-300">U 追踪仙术</span> 与 <span className="font-mono-num text-amber-300">O 锁敌大招</span>！
                 </p>
                 <p>
-                  <strong className="text-white">傻瓜式一键仙术与缩地法：</strong>系统全程自动锁定最近强敌（金色准星标识）。单按 <span className="font-mono-num text-amber-300">U/1</span> 发射 3D 追踪仙术，单按 <span className="font-mono-num text-amber-300">I/Q</span> 施展【缩地成寸】跨空瞬移贴脸，单按 <span className="font-mono-num text-amber-300">O/3</span> 自动锁敌释放九霄大招——也可直接鼠标点击屏幕底部技能槽释放！
+                  <strong className="text-white">全场地建筑与云岛皆可破坏：</strong>所有演武台、阁楼亭台与浮空仙云均带有耐久，灵波对轰、镇魔鼎炮击与雷法皆可震裂甚至彻底轰塌建筑——废墟中将爆出随机法宝或仙缘灵珠！
                 </p>
                 <p>
-                  <strong className="text-white">360° 格挡吸收再反弹：</strong>地面或空中按住 <span className="font-mono-num text-sky-300">L</span> 开启八卦乾坤盾，敌方飞剑与仙术触盾即以 <span className="font-mono-num text-amber-300">1.6×</span> 伤害金色追踪弹反；近战攻击 100% 吸收为反击灵能，松开 <span className="font-mono-num text-amber-300">L</span> 或按 <span className="font-mono-num text-amber-300">J</span> 瞬间回血并引爆 <span className="font-mono-num text-amber-300">1.75×</span> 乾坤反震冲击波！
-                </p>
-                <p>
-                  <strong className="text-white">防无限连公平保护：</strong>倒地最多受击 1 次，起身自带无敌；连续受击时按 <span className="font-mono-num text-amber-300">L + K</span> 可触发【真气反震】震飞敌手，6 连击自动触发保护重置站位。
+                  <strong className="text-white">6400 丈广阔仙域与一键闪身：</strong>战场横向拓宽至 <span className="font-mono-num text-sky-300">6400</span> 丈，配合 <span className="font-mono-num text-yellow-300">Shift/Space 无敌闪身</span>、多段轻功踏云与 <span className="font-mono-num text-sky-300">L 乾坤护盾弹反</span>，尽享神仙远程对轰爽感！
                 </p>
               </div>
             </div>
@@ -354,9 +353,16 @@ export const MoveListModal: React.FC<MoveListModalProps> = ({ onClose }) => {
                     <div className="flex items-center justify-between">
                       <span className="font-bold text-white">{w.name}</span>
                       <span className="text-xs font-mono-num text-amber-300">
-                        {w.isConsumable ? '即时饮用' : `伤害 ${w.damage} · 耐久 ${w.durability}`}
+                        {w.isConsumable ? '触碰即饮' : `耐久 ${w.durability}`}
                       </span>
                     </div>
+                    {!w.isConsumable && w.jSkillName && (
+                      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono-num">
+                        <span className="text-emerald-300">J: {w.jSkillName}</span>
+                        <span className="text-amber-300">U: {w.uSkillName}</span>
+                        <span className="text-sky-300">O: {w.oSkillName}</span>
+                      </div>
+                    )}
                     <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">{w.description}</p>
                   </div>
                 );

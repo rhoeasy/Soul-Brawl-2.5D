@@ -91,6 +91,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
           {choices.map((u, idx) => {
             const curLv = upgradeLevels[u.id] ?? 0;
             const nextLv = Math.min(u.maxLevel, curLv + 1);
+            const isShenTong = u.category === '神通';
             return (
               <button
                 key={u.id}
@@ -99,7 +100,11 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
                   soundEngine.playUiClick();
                   onSelect(u.id);
                 }}
-                className="group relative flex flex-col justify-between text-left bg-[#161E2E] hover:bg-[#1D283D] border border-white/12 hover:border-amber-400/80 p-5 transition-all cursor-pointer active:translate-y-[1px]"
+                className={`group relative flex flex-col justify-between text-left p-5 transition-all cursor-pointer active:translate-y-[1px] border ${
+                  isShenTong
+                    ? 'bg-[#1B1830] hover:bg-[#252042] border-amber-400/55 hover:border-amber-300 shadow-lg shadow-purple-950/40'
+                    : 'bg-[#161E2E] hover:bg-[#1D283D] border-white/12 hover:border-amber-400/80'
+                }`}
               >
                 {/* Colored top hairline accent */}
                 <div
@@ -113,7 +118,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
                       className="font-bold tracking-wider"
                       style={{ color: u.color }}
                     >
-                      {u.category}
+                      {isShenTong ? '★ 质变神通' : u.category}
                     </span>
                     <span className="font-mono-num text-slate-400 group-hover:text-amber-300">
                       [{idx + 1}] 快捷键

@@ -143,12 +143,19 @@ export class CombatRenderer {
         const s = entry.data;
         if (s.x + s.width + (s.rampRight ?? 0) < engine.cameraX - 120) continue;
         if (s.x - (s.rampLeft ?? 0) > engine.cameraX + ARENA_WIDTH + 120) continue;
-        this.drawStructure(ctx, s, engine.stageId, nowSec, stageBuffReady);
+        this.drawStructure(
+          ctx,
+          s,
+          engine.stageId,
+          nowSec,
+          stageBuffReady,
+          engine.structureStates.get(s.id)
+        );
       } else if (entry.kind === 'fighter') {
         const f = entry.data;
         const groundY = engine.getFloorHeightAt(f.x, f.z, f.y + 6);
         this.drawGroundShadow(ctx, f.x, f.z, f.y, groundY, f.isBoss ? 48 : 38);
-        this.drawFighter(ctx, f, groundY, f.uid === p1LockedUid && f.state !== 'KO');
+        this.drawFighter(ctx, engine, f, groundY, f.uid === p1LockedUid && f.state !== 'KO');
       } else if (entry.kind === 'item') {
         const it = entry.data;
         const groundY = engine.getFloorHeightAt(it.x, it.z, it.y + 6);
@@ -167,7 +174,9 @@ export class CombatRenderer {
       }
     }
 
-    // 5. Slash Arcs & Impact Particles (World Space)
+    // 5. Sky Tribulation Warning Circles, Black Hole Vortexes, Slash Arcs & Impact Particles (World Space)
+    this.drawSkyHazards(ctx, engine, nowSec);
+    this.drawVortexes(ctx, engine, nowSec);
     this.drawSlashArcs(ctx, engine);
     this.drawParticles(ctx, engine);
 
@@ -241,14 +250,26 @@ export class CombatRenderer {
     ctx.arc(moonX, moonY, 30, 0, Math.PI * 2);
     ctx.fill();
 
-    // Twinkling high-altitude celestial stars (brighten when ascending into sky!)
-    const starAlpha = 0.22 + skyRatio * 0.58;
+    // High-altitude Nine-Heavens cosmic aurora ribbons when soaring high into the sky!
+    if (skyRatio > 0.22) {
+      const aurAlpha = Math.min(0.42, (skyRatio - 0.22) * 0.56);
+      const aurGrad = ctx.createLinearGradient(0, 0, ARENA_WIDTH, 280);
+      aurGrad.addColorStop(0, `rgba(99, 102, 241, ${aurAlpha * 0.8})`);
+      aurGrad.addColorStop(0.5, `rgba(168, 85, 247, ${aurAlpha})`);
+      aurGrad.addColorStop(1, `rgba(56, 189, 248, ${aurAlpha * 0.75})`);
+      ctx.fillStyle = aurGrad;
+      ctx.fillRect(-30, -30, ARENA_WIDTH + 60, 320);
+    }
+
+    // Twinkling high-altitude celestial stars (brighten dramatically when ascending into 1650px cosmos!)
+    const starAlpha = 0.22 + skyRatio * 0.68;
+    const starCount = skyRatio > 0.35 ? 52 : 28;
     ctx.fillStyle = '#FEF3C7';
-    for (let i = 0; i < 28; i++) {
+    for (let i = 0; i < starCount; i++) {
       const sx = ((i * 197 + 43) % (ARENA_WIDTH + 80)) - 40;
-      const sy = ((i * 113 + 19) % 340) - 80 + cameraY * 0.16;
-      const sr = i % 3 === 0 ? 2.1 : 1.3;
-      ctx.globalAlpha = starAlpha * (0.45 + 0.55 * Math.sin(performance.now() * 0.002 + i));
+      const sy = ((i * 113 + 19) % 440) - 60 + cameraY * 0.14;
+      const sr = i % 3 === 0 ? 2.2 : 1.3;
+      ctx.globalAlpha = starAlpha * (0.45 + 0.55 * Math.sin(performance.now() * 0.0022 + i));
       ctx.beginPath();
       ctx.arc(sx, sy, sr, 0, Math.PI * 2);
       ctx.fill();
@@ -435,7 +456,8 @@ export class CombatRenderer {
     s: StageStructure,
     stageId: StageId,
     nowSec: number,
-    stageBuffReady: boolean
+    stageBuffReady: boolean,
+    st?: { hp: number; maxHp: number; destroyed: boolean; hitFlash: number; shakeTimer: number }
   ): void {
     const x = s.x;
     const w = s.width;
@@ -447,7 +469,40 @@ export class CombatRenderer {
     const depth = s.zMax - s.zMin;
     const outline = '#090D14';
 
+    // Destroyed structure -> sky clouds vanish cleanly; ground buildings leave weathered stone/timber rubble decals!
+    if (st?.destroyed) {
+      if (s.isOneWay || s.kind === 'upper_deck') return;
+      ctx.save();
+      const baseGroundY = s.zMax - baseH;
+      ctx.fillStyle = 'rgba(8, 12, 20, 0.42)';
+      ctx.beginPath();
+      ctx.ellipse(x + w * 0.5, baseGroundY - 2, w * 0.48, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const chunks = Math.max(5, Math.min(14, Math.floor(w / 42)));
+      for (let i = 0; i < chunks; i++) {
+        const frac = (i + 0.5) / chunks;
+        const rx = x + frac * w + Math.sin(i * 7.3) * 14;
+        const ry = baseGroundY - 6 + Math.cos(i * 4.1) * 5;
+        const rw = 18 + (i % 3) * 11;
+        const rh = 7 + (i % 2) * 5;
+        ctx.fillStyle = i % 3 === 0 ? s.accentColor : i % 2 === 0 ? s.frontColor : s.topColor;
+        ctx.strokeStyle = outline;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.rect(rx - rw * 0.5, ry - rh, rw, rh);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
     ctx.save();
+    if (st && st.shakeTimer > 0) {
+      const mag = (st.shakeTimer / 0.22) * 6;
+      ctx.translate((Math.random() * 2 - 1) * mag, (Math.random() * 2 - 1) * mag * 0.6);
+    }
 
     // Special Render Path: Floating Xianxia Cloud Island (One-way jump-through sky platform!)
     if (s.kind === 'cloud_platform') {
@@ -516,6 +571,34 @@ export class CombatRenderer {
       ctx.fillStyle = s.trimColor;
       ctx.fillRect(x + 4, deckFrontY - 2, w - 8, 3.5);
 
+      // Celestial Summit Cloud Buff Altar beacon (e.g. 九霄仙殿 at y=1180!)
+      if (s.grantsBuffPad) {
+        const padX = x + w * 0.5;
+        const padY = deckY + depth * 0.5;
+        const pulse = 0.5 + 0.5 * Math.sin(nowSec * 5.2);
+        if (stageBuffReady) {
+          const colGrad = ctx.createLinearGradient(padX, padY - 110, padX, padY + 4);
+          colGrad.addColorStop(0, 'rgba(253, 224, 71, 0)');
+          colGrad.addColorStop(1, `rgba(253, 224, 71, ${0.32 + pulse * 0.16})`);
+          ctx.fillStyle = colGrad;
+          ctx.fillRect(padX - 44, padY - 110, 88, 114);
+
+          ctx.strokeStyle = `rgba(254, 240, 138, ${0.72 + pulse * 0.28})`;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.ellipse(padX, padY, 48 + pulse * 6, 16 + pulse * 2, 0, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.font = '800 13px "Noto Serif SC", "Noto Sans SC", serif';
+          ctx.textAlign = 'center';
+          ctx.lineWidth = 3.5;
+          ctx.strokeStyle = '#090D14';
+          ctx.strokeText('▲ 登顶云巅 · 仙缘+法相25%', padX, padY - 30 + Math.sin(nowSec * 4.5) * 4);
+          ctx.fillStyle = '#FEF08A';
+          ctx.fillText('▲ 登顶云巅 · 仙缘+法相25%', padX, padY - 30 + Math.sin(nowSec * 4.5) * 4);
+        }
+      }
+
       // Subtle cloud summit nameplate (e.g. "九霄云巅")
       if (s.bannerText) {
         ctx.font = '700 13px "Noto Serif SC", "Noto Sans SC", serif';
@@ -525,6 +608,34 @@ export class CombatRenderer {
         ctx.strokeText(s.bannerText, x + w * 0.5, deckFrontY + 26);
         ctx.fillStyle = '#FEF3C7';
         ctx.fillText(s.bannerText, x + w * 0.5, deckFrontY + 26);
+      }
+
+      // Destructible cloud damage overlay & mini HP bar when chipped
+      if (st && st.hp < st.maxHp) {
+        const hpRatio = Math.max(0, st.hp / Math.max(1, st.maxHp));
+        if (st.hitFlash > 0) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+          ctx.beginPath();
+          ctx.roundRect(x, deckY, w, depth, 10);
+          ctx.fill();
+        }
+        ctx.strokeStyle = hpRatio < 0.4 ? '#F59E0B' : '#090D14';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x + w * 0.35, deckY + 4);
+        ctx.lineTo(x + w * 0.48, deckY + depth * 0.55);
+        ctx.lineTo(x + w * 0.42, deckFrontY + 8);
+        ctx.moveTo(x + w * 0.65, deckY + 6);
+        ctx.lineTo(x + w * 0.58, deckFrontY + 6);
+        ctx.stroke();
+
+        const barW = Math.min(110, w * 0.52);
+        const barX = x + (w - barW) * 0.5;
+        const barY = deckY - 12;
+        ctx.fillStyle = 'rgba(9, 13, 20, 0.85)';
+        ctx.fillRect(barX, barY, barW, 5);
+        ctx.fillStyle = hpRatio < 0.35 ? '#EF4444' : '#F59E0B';
+        ctx.fillRect(barX + 1, barY + 1, (barW - 2) * hpRatio, 3);
       }
 
       ctx.restore();
@@ -1015,6 +1126,37 @@ export class CombatRenderer {
       ctx.fillRect(x, frontTopY, w, 5);
     }
 
+    // Destructible Building Fracture Cracks, Hit-Flash & Mini Durability Bar
+    if (st && st.hp < st.maxHp) {
+      const hpRatio = Math.max(0, st.hp / Math.max(1, st.maxHp));
+      const crackCount = hpRatio < 0.35 ? 4 : hpRatio < 0.7 ? 2 : 1;
+
+      if (st.hitFlash > 0) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.36)';
+        ctx.fillRect(x, topY, w, depth + wallH);
+      }
+
+      ctx.strokeStyle = hpRatio < 0.35 ? '#F59E0B' : '#090D14';
+      ctx.lineWidth = hpRatio < 0.35 ? 2.6 : 2;
+      for (let c = 0; c < crackCount; c++) {
+        const cx = x + ((c + 1) / (crackCount + 1)) * w;
+        ctx.beginPath();
+        ctx.moveTo(cx, frontTopY);
+        ctx.lineTo(cx - 12, frontTopY + wallH * 0.34);
+        ctx.lineTo(cx + 9, frontTopY + wallH * 0.66);
+        ctx.lineTo(cx - 6, frontTopY + wallH);
+        ctx.stroke();
+      }
+
+      const barW = Math.min(130, Math.max(64, w * 0.36));
+      const barX = x + (w - barW) * 0.5;
+      const barY = topY - 14;
+      ctx.fillStyle = 'rgba(9, 13, 20, 0.88)';
+      ctx.fillRect(barX, barY, barW, 6);
+      ctx.fillStyle = hpRatio < 0.35 ? '#EF4444' : hpRatio < 0.68 ? '#F59E0B' : '#34D399';
+      ctx.fillRect(barX + 1, barY + 1, (barW - 2) * hpRatio, 4);
+    }
+
     ctx.restore();
   }
 
@@ -1038,6 +1180,7 @@ export class CombatRenderer {
 
   private drawFighter(
     ctx: CanvasRenderingContext2D,
+    engine: CombatEngine,
     f: FighterEntity,
     groundY: number,
     isLockedTarget: boolean
@@ -1045,7 +1188,81 @@ export class CombatRenderer {
     const profile = FIGHTER_ROSTER[f.fighterId];
     const depthScale = 0.92 + ((f.z - ARENA_MIN_Z) / (ARENA_MAX_Z - ARENA_MIN_Z)) * 0.14;
     const bossScale = f.isBoss ? 1.18 : 1.0;
-    const totalScale = depthScale * bossScale;
+    const awakenScale = f.awakenTimer > 0 ? 1.12 : 1.0;
+    const totalScale = depthScale * bossScale * awakenScale;
+
+    // 0. Nine-Heavens Awaken Golden Avatar Wings & Sun-Disk Halo (九霄法相真身)
+    if (f.awakenTimer > 0 && f.state !== 'KO') {
+      const cx = f.x;
+      const cy = f.z - f.y - 54 * totalScale;
+      const flap = Math.sin(f.animTime * 9.5) * 8;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      // Radiant golden sun-disk halo behind head
+      const haloGrad = ctx.createRadialGradient(cx, cy - 12, 8, cx, cy - 12, 74 * totalScale);
+      haloGrad.addColorStop(0, 'rgba(255, 255, 255, 0.72)');
+      haloGrad.addColorStop(0.45, 'rgba(250, 204, 21, 0.45)');
+      haloGrad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+      ctx.fillStyle = haloGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy - 12, 74 * totalScale, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rotating golden dharma wheel behind back
+      ctx.save();
+      ctx.translate(cx, cy - 10);
+      ctx.rotate(f.animTime * 2.4);
+      ctx.strokeStyle = 'rgba(254, 240, 138, 0.85)';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(0, 0, 44 * totalScale, 0, Math.PI * 2);
+      ctx.stroke();
+      for (let k = 0; k < 8; k++) {
+        const a = (k * Math.PI) / 4;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * 34 * totalScale, Math.sin(a) * 34 * totalScale);
+        ctx.lineTo(Math.cos(a) * 52 * totalScale, Math.sin(a) * 52 * totalScale);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Twin luminous spirit-flame wings!
+      for (const side of [-1, 1]) {
+        ctx.fillStyle = 'rgba(253, 224, 71, 0.36)';
+        ctx.strokeStyle = '#FEF08A';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(cx + side * 10, cy);
+        ctx.quadraticCurveTo(
+          cx + side * 66 * totalScale,
+          cy - 44 * totalScale + flap,
+          cx + side * 88 * totalScale,
+          cy - 18 * totalScale + flap
+        );
+        ctx.quadraticCurveTo(
+          cx + side * 62 * totalScale,
+          cy + 12 * totalScale + flap * 0.5,
+          cx + side * 12,
+          cy + 14
+        );
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 0b. 神通 · 太虚剑影分身 (Astral Mirror Phantom Clone hovering beside P1)
+    const cloneLv = engine.getUpgradeLevel(f, 'astral_clone');
+    if (cloneLv >= 1 && f.state !== 'KO') {
+      const bob = Math.sin(f.animTime * 5.2) * 8;
+      const cloneX = f.x - f.facing * 56;
+      const cloneScreenY = f.z - (f.y + 72) + bob;
+      ctx.save();
+      ctx.globalAlpha = 0.52;
+      this.drawFighterBody(ctx, f, cloneX, cloneScreenY, f.facing, totalScale * 0.84, f.state, '#22D3EE');
+      ctx.restore();
+    }
 
     // Draw motion afterimages first
     for (const img of f.afterimages) {
@@ -1168,6 +1385,40 @@ export class CombatRenderer {
           ctx.arc(sx, sy, 4, 0, Math.PI * 2);
           ctx.fill();
         }
+      }
+
+      // 神通 · 周天护体剑阵 (Orbiting Spirit Swords that auto-slice foes & intercept projectiles!)
+      const orbitLv = engine.getUpgradeLevel(f, 'orbit_swords');
+      if (orbitLv >= 1) {
+        const count = orbitLv * 2;
+        const orbitR = 78;
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        for (let s = 0; s < count; s++) {
+          const ang = f.orbitAngle + (s * Math.PI * 2) / count;
+          const sx = f.x + Math.cos(ang) * orbitR;
+          const sy = f.z - (f.y + 48 + Math.sin(ang) * (orbitR * 0.56));
+          ctx.save();
+          ctx.translate(sx, sy);
+          ctx.rotate(ang + Math.PI * 0.5);
+          // Luminous cyan-gold flying sword blade
+          ctx.fillStyle = '#22D3EE';
+          ctx.beginPath();
+          ctx.moveTo(22, 0);
+          ctx.lineTo(6, -5);
+          ctx.lineTo(-16, -2.5);
+          ctx.lineTo(-20, 0);
+          ctx.lineTo(-16, 2.5);
+          ctx.lineTo(6, 5);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(-12, -1.2, 28, 2.4);
+          ctx.fillStyle = '#FDE047';
+          ctx.fillRect(-14, -6.5, 3, 13);
+          ctx.restore();
+        }
+        ctx.restore();
       }
     }
 
@@ -1358,6 +1609,9 @@ export class CombatRenderer {
       bodyYOffset = -28;
     } else if (state === 'RUN') {
       bodyRot = 0.24;
+    } else if (state === 'DASH') {
+      bodyRot = 0.38;
+      bodyYOffset = -6;
     } else if (state === 'HURT') {
       bodyRot = -0.22;
     } else if (state === 'DIZZY') {
@@ -2052,9 +2306,256 @@ export class CombatRenderer {
       ctx.beginPath();
       ctx.ellipse(0, 2, p.radius * 0.9, p.radius * 0.34, 0, 0, Math.PI * 2);
       ctx.stroke();
+    } else if (p.kind === 'celestial_beam') {
+      // 诛仙神光炮 (Giant Piercing Golden-White Celestial Laser Lance!)
+      const ang = Math.atan2(-(p.vy || 0), p.vx || 1);
+      ctx.rotate(ang);
+      ctx.globalCompositeOperation = 'lighter';
+
+      // Long incandescent outer beam envelope
+      const beamGrad = ctx.createLinearGradient(-150, 0, 70, 0);
+      beamGrad.addColorStop(0, 'rgba(245, 158, 11, 0)');
+      beamGrad.addColorStop(0.55, 'rgba(250, 204, 21, 0.85)');
+      beamGrad.addColorStop(1, 'rgba(255, 255, 255, 1)');
+      ctx.fillStyle = beamGrad;
+      ctx.beginPath();
+      ctx.ellipse(-28, 0, 128, 28, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Blinding white inner laser core
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.ellipse(-10, 0, 96, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Shock rings around beam tip
+      ctx.strokeStyle = '#FEF08A';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(26, 0, 10, 32, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (p.kind === 'meteor') {
+      // 九天星陨 (Blazing Celestial Fireball Meteor plunging diagonally!)
+      const ang = Math.atan2(-(p.vy || -1), p.vx || 1);
+      ctx.rotate(ang);
+
+      // Fiery comet tail
+      const tailGrad = ctx.createLinearGradient(-110, 0, 24, 0);
+      tailGrad.addColorStop(0, 'rgba(239, 68, 68, 0)');
+      tailGrad.addColorStop(0.55, 'rgba(249, 115, 22, 0.82)');
+      tailGrad.addColorStop(1, 'rgba(254, 240, 138, 1)');
+      ctx.fillStyle = tailGrad;
+      ctx.beginPath();
+      ctx.moveTo(26, 0);
+      ctx.lineTo(-105, -26);
+      ctx.lineTo(-82, 0);
+      ctx.lineTo(-105, 26);
+      ctx.closePath();
+      ctx.fill();
+
+      // Molten rock core
+      ctx.fillStyle = '#7C2D12';
+      ctx.strokeStyle = '#FEF08A';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, 22, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#FEF08A';
+      ctx.beginPath();
+      ctx.arc(6, 0, 9, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (p.kind === 'chakram') {
+      // 八卦乾坤圈 (Spinning luminous cyan-gold Bagua Chakram ring!)
+      const spin = performance.now() * 0.022;
+      ctx.rotate(spin);
+      const r = Math.max(18, p.radius * 0.65);
+
+      ctx.strokeStyle = '#06B6D4';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#FEF08A';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 4 blazing Bagua blades around perimeter
+      ctx.fillStyle = '#FFFFFF';
+      for (let k = 0; k < 4; k++) {
+        ctx.rotate(Math.PI * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(r + 8, 0);
+        ctx.lineTo(r - 4, -5);
+        ctx.lineTo(r - 4, 5);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (p.kind === 'thunder_orb') {
+      // 降魔雷印波 (Crackling golden thunder sphere with live lightning arcs!)
+      const r = Math.max(16, p.radius * 0.72);
+      const grad = ctx.createRadialGradient(0, 0, 3, 0, 0, r * 1.45);
+      grad.addColorStop(0, '#FFFFFF');
+      grad.addColorStop(0.42, '#FDE047');
+      grad.addColorStop(0.75, '#F59E0B');
+      grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 1.45, 0, Math.PI * 2);
+      ctx.fill();
+
+      const seed = Math.floor(performance.now() / 55);
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2.2;
+      for (let a = 0; a < 3; a++) {
+        const ang = seed * 1.9 + a * 2.1;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ang) * r * 0.3, Math.sin(ang) * r * 0.3);
+        ctx.lineTo(Math.cos(ang + 0.4) * r * 0.85, Math.sin(ang + 0.4) * r * 0.85);
+        ctx.lineTo(Math.cos(ang + 0.15) * r * 1.3, Math.sin(ang + 0.15) * r * 1.3);
+        ctx.stroke();
+      }
+    } else if (p.kind === 'cauldron_bomb') {
+      // 镇魔赤焰炮 (Molten bronze cauldron blast orb wrapped in crimson-gold flame!)
+      const r = Math.max(18, p.radius * 0.72);
+      const spin = performance.now() * 0.012;
+      ctx.rotate(spin);
+
+      const glow = ctx.createRadialGradient(0, 0, 4, 0, 0, r * 1.55);
+      glow.addColorStop(0, '#FEF08A');
+      glow.addColorStop(0.5, 'rgba(234, 88, 12, 0.85)');
+      glow.addColorStop(1, 'rgba(234, 88, 12, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 1.55, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#7C2D12';
+      ctx.strokeStyle = '#FDE047';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.78, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Golden bronze rune band
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.72, 0);
+      ctx.lineTo(r * 0.72, 0);
+      ctx.stroke();
     }
 
     ctx.restore();
+  }
+
+  private drawVortexes(ctx: CanvasRenderingContext2D, engine: CombatEngine, nowSec: number): void {
+    for (const v of engine.vortexes) {
+      const sy = v.z - v.y;
+      const ratio = Math.max(0, Math.min(1, v.life / Math.max(0.01, v.maxLife)));
+      const pulse = 0.85 + 0.15 * Math.sin(nowSec * 16);
+      const r = v.radius * (0.48 + (1 - ratio) * 0.22) * pulse;
+
+      ctx.save();
+      ctx.translate(v.x, sy);
+
+      // Outer gravitational pull distortion ring
+      ctx.strokeStyle = 'rgba(192, 132, 252, 0.55)';
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([12, 8]);
+      ctx.beginPath();
+      ctx.arc(0, 0, v.radius * 0.65, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Swirling purple-gold nebula glow
+      ctx.globalCompositeOperation = 'lighter';
+      const grad = ctx.createRadialGradient(0, 0, 8, 0, 0, r);
+      grad.addColorStop(0, 'rgba(254, 240, 138, 0.9)');
+      grad.addColorStop(0.38, 'rgba(168, 85, 247, 0.72)');
+      grad.addColorStop(1, 'rgba(88, 28, 135, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rotating spiral arms
+      ctx.rotate(nowSec * 6.5);
+      ctx.strokeStyle = '#E9D5FF';
+      ctx.lineWidth = 3;
+      for (let k = 0; k < 4; k++) {
+        ctx.rotate(Math.PI * 0.5);
+        ctx.beginPath();
+        ctx.arc(14, 0, r * 0.52, 0, Math.PI * 0.85);
+        ctx.stroke();
+      }
+
+      // Dark event horizon singularity core
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.fillStyle = '#090714';
+      ctx.strokeStyle = '#FDE047';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.restore();
+    }
+  }
+
+  private drawSkyHazards(ctx: CanvasRenderingContext2D, engine: CombatEngine, nowSec: number): void {
+    for (const h of engine.skyHazards) {
+      const sy = h.z - h.y;
+      const progress = 1 - Math.max(0, Math.min(1, h.timer / Math.max(0.01, h.maxTimer)));
+      const flash = 0.55 + 0.45 * Math.sin(nowSec * 22);
+
+      ctx.save();
+      ctx.translate(h.x, sy);
+
+      // Telegraphed golden Daoist thunder strike zone
+      ctx.fillStyle = `rgba(250, 204, 21, ${0.12 + progress * 0.24})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, h.radius, h.radius * 0.34, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Outer danger ring
+      ctx.strokeStyle = `rgba(254, 240, 138, ${0.65 + flash * 0.35})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, h.radius, h.radius * 0.34, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Shrinking countdown inner ring
+      const innerR = Math.max(8, h.radius * (1 - progress));
+      ctx.strokeStyle = '#EF4444';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, innerR, innerR * 0.34, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Vertical sky beam precursor
+      const beamGrad = ctx.createLinearGradient(0, -340, 0, 0);
+      beamGrad.addColorStop(0, 'rgba(250, 204, 21, 0)');
+      beamGrad.addColorStop(1, `rgba(250, 204, 21, ${0.12 + progress * 0.3})`);
+      ctx.fillStyle = beamGrad;
+      ctx.fillRect(-16, -340, 32, 340);
+
+      ctx.font = '800 13px "Noto Sans SC", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = '#090D14';
+      ctx.strokeText('⚡ 天劫落雷', 0, -24);
+      ctx.fillStyle = '#FEF08A';
+      ctx.fillText('⚡ 天劫落雷', 0, -24);
+
+      ctx.restore();
+    }
   }
 
   private drawSlashArcs(ctx: CanvasRenderingContext2D, engine: CombatEngine): void {
@@ -2080,8 +2581,8 @@ export class CombatRenderer {
       ctx.save();
       ctx.globalAlpha = pt.alpha;
 
-      // Additive bloom for luminous Xianxia spell particles
-      if (pt.kind !== 'dust') {
+      // Additive bloom for luminous Xianxia spell particles (keep dust & solid debris opaque!)
+      if (pt.kind !== 'dust' && pt.kind !== 'debris') {
         ctx.globalCompositeOperation = 'lighter';
       }
 
@@ -2209,6 +2710,19 @@ export class CombatRenderer {
         ctx.strokeStyle = '#FFFFFF';
         ctx.lineWidth = 1.4;
         ctx.stroke();
+      } else if (pt.kind === 'debris') {
+        // Tumbling solid stone / timber / jade wreckage chunk
+        ctx.translate(pt.x, sy);
+        ctx.rotate(pt.rot ?? 0);
+        const w = pt.size * 1.35;
+        const h = pt.size * 0.85;
+        ctx.fillStyle = pt.color;
+        ctx.strokeStyle = '#090D14';
+        ctx.lineWidth = 1.6;
+        ctx.fillRect(-w * 0.5, -h * 0.5, w, h);
+        ctx.strokeRect(-w * 0.5, -h * 0.5, w, h);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+        ctx.fillRect(-w * 0.5 + 1, -h * 0.5 + 1, w - 2, h * 0.35);
       } else {
         ctx.fillStyle = pt.color;
         ctx.beginPath();
